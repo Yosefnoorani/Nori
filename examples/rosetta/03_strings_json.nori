@@ -1,0 +1,80 @@
+mod strings_json
+
+@intent "String, URL, base64, and JSON helpers from JavaScript, TypeScript, and Python"
+
+@mode(mem=own, fx=pure, conc=async)
+fn split_csv(s: str) -> slice<str>
+{
+  %0 = str.split s ","
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn join_csv(parts: slice<str>) -> str
+{
+  %0 = str.join parts ","
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn trim_s(s: str) -> str
+{
+  %0 = str.trim s
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn replace_s(s: str) -> str
+{
+  %0 = str.replace s "foo" "bar"
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn regex_match(s: str) -> bool
+{
+  %0 = str.regex_match s "^[a-z]+$"
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn json_parse(s: str) -> str
+{
+  %0 = json.parse s
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn json_stringify(s: str) -> str
+{
+  %0 = json.stringify s
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn url_parse(s: str) -> str
+{
+  %0 = url.parse s
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn url_encode(s: str) -> str
+{
+  %0 = url.encode s
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn b64_encode(s: str) -> str
+{
+  %0 = str.base64_encode s
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn b64_decode(s: str) -> str
+{
+  %0 = str.base64_decode s
+  ret %0
+}

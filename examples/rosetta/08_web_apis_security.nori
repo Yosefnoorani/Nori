@@ -1,0 +1,65 @@
+mod web_apis
+
+@intent "HTTP routes, connectors, HMAC webhooks, secrets, capabilities, and schema evolution"
+
+schema ChargeRes_v1 {
+  id: str
+  amount: f64
+}
+
+schema ChargeRes_v2 {
+  id: str
+  amount: f64
+}
+
+@compat(ChargeRes_v1 -> ChargeRes_v2)
+
+connector billing_api {
+  domain billing
+}
+
+route create_charge {
+  method "POST"
+  path "/charges"
+  handler handle_charge
+}
+
+route graphql_charge {
+  method "POST"
+  path "/graphql"
+  handler handle_charge
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn handle_charge(amount: f64) -> f64
+  @pre amount > 0.0
+{
+  ret amount
+}
+
+@mode(mem=own, fx=net, conc=async)
+fn call_billing(cap billing: Domain, body: str) -> str
+{
+  %0 = net.post billing_api "https://billing.example/v1/charges" body
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn sign_webhook(key: secret<str>, body: str) -> str
+{
+  %0 = hmac.sha256 key body
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn verify_webhook(key: secret<str>, body: str, sig: str) -> bool
+{
+  %0 = webhook.verify key body sig
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn redact_secret(key: secret<str>) -> str
+{
+  ret "redacted"
+}

@@ -5,6 +5,7 @@ import { isSecretType, typeToString, typesEqual, unwrapSecret } from "./ast.js";
 import { checkCompat } from "./compat.js";
 import { diag, failResult, okResult, type CheckResult, type Diagnostic } from "./diagnostics.js";
 import { parse } from "./parser.js";
+import { isStdlibOp, SYMBOL_FIRST_ARG } from "./builtins.js";
 
 interface Symbols {
   schemas: Map<string, { fields: Map<string, TypeNode> }>;
@@ -12,6 +13,8 @@ interface Symbols {
   queries: Map<string, QueryNode>;
   connectors: Map<string, { domain: string; allowSecrets: boolean }>;
   fns: Map<string, FnNode>;
+  frames: Set<string>;
+  routes: Map<string, string>;
 }
 
 interface ValueInfo {
@@ -39,6 +42,8 @@ function collect(mod: ModuleAst): Symbols {
     queries: new Map(),
     connectors: new Map(),
     fns: new Map(),
+    frames: new Set(),
+    routes: new Map(),
   };
   for (const d of mod.decls) {
     if (d.kind === "schema") s.schemas.set(d.name, { fields: new Map(d.fields.map((f) => [f.name, f.type])) });
@@ -46,6 +51,8 @@ function collect(mod: ModuleAst): Symbols {
     if (d.kind === "query") s.queries.set(d.name, d);
     if (d.kind === "connector") s.connectors.set(d.name, { domain: d.domain, allowSecrets: d.allowSecrets });
     if (d.kind === "fn") s.fns.set(d.name, d);
+    if (d.kind === "frame") s.frames.add(d.name);
+    if (d.kind === "route") s.routes.set(d.name, d.handler);
   }
   return s;
 }
@@ -120,6 +127,7 @@ function resolveOperand(
     return v;
   }
   if (op.kind === "name") {
+    if (op.name === "na") return { type: prim("f64", op.line), secret: false };
     const v = env.get(op.name);
     if (!v) {
       out.push(diag({
@@ -191,10 +199,18 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
 
   const handleOp = (op: string, args: Operand[], schema: string | undefined, dest: number | null, line: number, idx: number) => {
     checkEffect(fn, op, line, dest, out);
+    const laterDefs = new Set<number>();
+    for (const ins of fn.body) if (ins.kind === "assign") laterDefs.add(ins.dest);
     const vals = args.map((a, i) => {
-      // First argument of call/db.query/net.post/ai.infer is a symbol, not a value.
-      if (i === 0 && a.kind === "name" && (op === "call" || op === "db.query" || op === "net.post" || op === "ai.infer")) {
+      // First argument of several ops is a symbol, not a value.
+      if (i === 0 && a.kind === "name" && SYMBOL_FIRST_ARG.has(op) && op !== "slice.map" && op !== "slice.filter" && op !== "slice.flat_map" && op !== "slice.group_by" && op !== "slice.any" && op !== "slice.all" && op !== "slice.reduce") {
         return null;
+      }
+      if ((op === "slice.map" || op === "slice.filter" || op === "slice.flat_map" || op === "slice.group_by" || op === "slice.any" || op === "slice.all" || op === "slice.reduce" || op === "async.spawn" || op === "async.fanout" || op === "policy.retry") && a.kind === "name" && sym.fns.has(a.name)) {
+        return null;
+      }
+      if (op === "phi" && i === 1 && a.kind === "ssa" && !ssa.has(a.index) && laterDefs.has(a.index)) {
+        return { type: prim("f64", a.line), secret: false };
       }
       return resolveOperand(a, env, ssa, fn, dest, out);
     });
@@ -202,9 +218,33 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
     if (op === "add.f64" || op === "sub.f64" || op === "mul.f64" || op === "div.f64" || op === "lt.f64" || op === "gt.f64") {
       expectPrim(vals[0] ?? null, "f64", fn, dest ?? idx, line, out);
       expectPrim(vals[1] ?? null, "f64", fn, dest ?? idx, line, out);
-    } else if (op === "add.i64" || op === "sub.i64" || op === "mul.i64" || op === "eq.i64") {
+    } else if (op === "add.i64" || op === "sub.i64" || op === "mul.i64" || op === "eq.i64" || op === "lt.i64" || op === "gt.i64" || op === "div.i64" || op === "rem.i64") {
       expectPrim(vals[0] ?? null, "i64", fn, dest ?? idx, line, out);
       expectPrim(vals[1] ?? null, "i64", fn, dest ?? idx, line, out);
+    } else if (isStdlibOp(op) && op !== "phi") {
+      if (op === "db.query_batch") {
+        checkEffect(fn, "db.query", line, dest, out);
+        const qn = args[0]?.kind === "name" ? args[0].name : null;
+        const q = qn ? sym.queries.get(qn) : undefined;
+        if (!q) {
+          out.push(diag({
+            fn: fn.name, instr: dest, code: "E501_UNKNOWN_COLUMN",
+            message: `unknown query '${qn ?? "?"}'`,
+            fix_hint: "Declare the query before calling db.query_batch.",
+            line,
+          }));
+        } else if (!tables.has(q.table)) {
+          out.push(diag({
+            fn: fn.name, instr: dest, code: "E410_CAPABILITY_DENIED",
+            message: `query '${q.name}' touches table '${q.table}' without a Table cap`,
+            fix_hint: `Add parameter 'cap ${q.table}: Table<${q.table}>' to ${fn.name}.`,
+            line,
+          }));
+        }
+      }
+      if ((op === "hmac.sha256" || op === "webhook.verify") && false) {
+        // secrets are allowed as HMAC inputs; the digest is not secret-tainted below
+      }
     } else if (op === "fold.add.f64") {
       const v = vals[0];
       if (v && (unwrapSecret(v.type).kind !== "slice" || (unwrapSecret(v.type) as { inner: TypeNode }).inner.kind !== "prim")) {
@@ -318,7 +358,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         if (q.op === "select" && fn.mode.fx === "db_write") {
           // allowed
         }
-        if (q.op === "insert" && fn.mode.fx !== "db_write") {
+        if ((q.op === "insert" || q.op === "upsert") && fn.mode.fx !== "db_write") {
           out.push(diag({
             fn: fn.name, instr: dest, code: "E300_EFFECT",
             message: `insert query '${q.name}' requires fx=db_write`,
@@ -395,9 +435,50 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
       } else if (op === "net.post") {
         type = prim("str", line);
         secret = false;
-      } else if (op === "log") {
+      } else       if (op === "log") {
+        type = prim("str", line);
+      } else if (op === "phi") {
+        type = vals[0]?.type ?? prim("f64", line);
+        secret = vals[0]?.secret ?? false;
+      } else if (op === "lt.i64" || op === "gt.i64" || op === "result.is_ok" || op === "na.is" || op === "slice.any" || op === "slice.all" || op === "str.regex_match" || op === "webhook.verify" || op === "rate.limit") {
+        type = prim("bool", line);
+        secret = false;
+      } else if (op === "div.i64" || op === "rem.i64" || op === "slice.len") {
+        type = prim("i64", line);
+      } else if (op === "str.split") {
+        type = { kind: "slice", inner: prim("str", line), line };
+        secret = false;
+      } else if (op.startsWith("str.") || op.startsWith("url.") || op === "json.stringify" || op === "hmac.sha256" || op === "json.parse") {
+        type = prim("str", line);
+        secret = false;
+      } else if (op === "stats.rolling_mean" || op === "na.fill") {
+        type = { kind: "slice", inner: prim("f64", line), line };
+      } else if (op === "stats.linreg" || op === "frame.select") {
+        type = op === "stats.linreg" ? prim("str", line) : { kind: "slice", inner: prim("f64", line), line };
+      } else if (op.startsWith("stats.") || op === "min.f64" || op === "max.f64" || op === "abs.f64" || op === "clamp.f64" || op === "lerp.f64" || op === "vec.dot" || op === "vec.cosine" || op === "frame.summarize" || op === "slice.reduce") {
+        type = prim("f64", line);
+      } else if (op.startsWith("slice.") || op === "db.query_batch" || op.startsWith("frame.") || op === "rag.retrieve" || op === "async.fanout") {
+        type = { kind: "slice", inner: prim("f64", line), line };
+        if (op === "rag.retrieve") type = { kind: "slice", inner: prim("str", line), line };
+        if (op === "slice.map" && vals[0]) type = vals[0].type;
+      } else if (op === "result.ok" || op === "result.err") {
+        type = { kind: "result", ok: vals[0]?.type ?? prim("str", line), err: prim("str", line), line };
+      } else if (op === "async.spawn" || op === "policy.retry") {
+        const calleeName = args[0]?.kind === "name" ? args[0].name : "";
+        type = sym.fns.get(calleeName)?.ret ?? prim("str", line);
+      } else if (op === "async.fanout") {
+        const calleeName = args[0]?.kind === "name" ? args[0].name : "";
+        const ret = sym.fns.get(calleeName)?.ret;
+        type = { kind: "slice", inner: ret ?? prim("f64", line), line };
+      } else if (op === "result.unwrap_or" || op === "try" || op === "async.await" || op === "actor.recv") {
+        type = vals[0]?.type ?? prim("str", line);
+        if (op === "result.unwrap_or" && vals[0] && unwrapSecret(vals[0].type).kind === "result") {
+          type = (unwrapSecret(vals[0].type) as { ok: TypeNode }).ok;
+        }
+      } else if (op === "actor.send") {
         type = prim("str", line);
       }
+      if (op === "hmac.sha256" || op === "webhook.verify") secret = false;
       ssa.set(dest, { type, secret });
     }
   };
@@ -460,9 +541,34 @@ function verifyQueries(mod: ModuleAst, sym: Symbols, out: Diagnostic[]): void {
       }));
       continue;
     }
-    const cols = new Set(table.columns.map((c) => c.name));
+    const known = new Set<string>();
+    const addTableCols = (tname: string) => {
+      const t = sym.tables.get(tname);
+      if (!t) return;
+      for (const c of t.columns) {
+        known.add(c.name);
+        known.add(`${tname}.${c.name}`);
+      }
+    };
+    addTableCols(d.table);
+    for (const j of d.joins ?? []) {
+      if (!sym.tables.has(j.table)) {
+        out.push(diag({
+          fn: null, instr: null, code: "E501_UNKNOWN_COLUMN",
+          message: `query '${d.name}' joins unknown table '${j.table}'`,
+          fix_hint: `Declare table ${j.table}.`,
+          line: j.line,
+        }));
+      }
+      addTableCols(j.table);
+    }
+    const colOk = (c: string) => {
+      if (known.has(c)) return true;
+      const bare = c.includes(".") ? c.slice(c.lastIndexOf(".") + 1) : c;
+      return known.has(bare);
+    };
     for (const c of d.columns) {
-      if (!cols.has(c)) {
+      if (!colOk(c)) {
         out.push(diag({
           fn: null, instr: null, code: "E501_UNKNOWN_COLUMN",
           message: `query '${d.name}' references unknown column '${c}' on table '${d.table}'`,
@@ -472,7 +578,7 @@ function verifyQueries(mod: ModuleAst, sym: Symbols, out: Diagnostic[]): void {
       }
     }
     for (const p of d.preds) {
-      if (!cols.has(p.column)) {
+      if (!colOk(p.column)) {
         out.push(diag({
           fn: null, instr: null, code: "E501_UNKNOWN_COLUMN",
           message: `query '${d.name}' filters unknown column '${p.column}'`,
@@ -481,13 +587,17 @@ function verifyQueries(mod: ModuleAst, sym: Symbols, out: Diagnostic[]): void {
         }));
       }
     }
-    if (tenantScoped(table) && !d.preds.some((p) => p.kind === "eq_tenant")) {
-      out.push(diag({
-        fn: null, instr: null, code: "E430_TENANT_ISOLATION",
-        message: `tenant-scoped table '${d.table}' queried without tenant=ctx.tenant`,
-        fix_hint: "Add `and tenant = ctx.tenant` to the query where clause.",
-        line: d.line,
-      }));
+    const scoped = [d.table, ...(d.joins ?? []).map((j) => j.table)];
+    for (const tname of scoped) {
+      const t = sym.tables.get(tname);
+      if (t && tenantScoped(t) && !d.preds.some((p) => p.kind === "eq_tenant")) {
+        out.push(diag({
+          fn: null, instr: null, code: "E430_TENANT_ISOLATION",
+          message: `tenant-scoped table '${tname}' queried without tenant=ctx.tenant`,
+          fix_hint: "Add `and tenant = ctx.tenant` to the query where clause.",
+          line: d.line,
+        }));
+      }
     }
   }
 }
@@ -498,6 +608,14 @@ export function verifyModule(mod: ModuleAst): CheckResult {
   verifyQueries(mod, sym, out);
   for (const d of mod.decls) {
     if (d.kind === "fn") verifyFn(d, sym, out);
+    if (d.kind === "route" && !sym.fns.has(d.handler)) {
+      out.push(diag({
+        fn: d.handler, instr: null, code: "E200_UNKNOWN_CALL",
+        message: `route '${d.name}' handler '${d.handler}' is not declared`,
+        fix_hint: `Declare fn ${d.handler}.`,
+        line: d.line,
+      }));
+    }
   }
   out.push(...checkCompat(mod));
   if (out.length === 0) return okResult();

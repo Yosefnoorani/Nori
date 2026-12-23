@@ -1,0 +1,56 @@
+mod errors_contracts
+
+@intent "Result, try, fallbacks, and contracts from Rust, Go, and TypeScript"
+
+schema DivErr {
+  code: str
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn safe_div(a: f64, b: f64) -> result<f64, str>
+  @pre b >= 0.0
+{
+  %0 = eq.i64 0 0
+  %1 = gt.f64 b 0.0
+  br_if %1 ok
+  %2 = result.err "div_by_zero"
+  ret %2
+  label ok
+  %3 = div.f64 a b
+  %4 = result.ok %3
+  ret %4
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn div_or_default(a: f64, b: f64) -> f64
+{
+  %0 = call safe_div a b
+  %1 = result.unwrap_or %0 0.0
+  ret %1
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn div_try(a: f64, b: f64) -> f64
+{
+  %0 = call safe_div a b
+  %1 = try %0
+  ret %1
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn is_ok_div(a: f64, b: f64) -> bool
+{
+  %0 = call safe_div a b
+  %1 = result.is_ok %0
+  ret %1
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn guarded_tax(price: f64) -> f64
+  @pre price >= 0.0
+  @post result >= 0.0
+{
+  %0 = mul.f64 price 0.2
+  %1 = add.f64 price %0
+  ret %1
+}

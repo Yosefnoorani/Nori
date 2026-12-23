@@ -250,3 +250,57 @@ test("applyFixes can add tenant predicate", () => {
   const fixed = applyFixes(src, result.diagnostics);
   assert.match(fixed, /ctx.tenant/);
 });
+
+test("phi loops compute gcd and factorial", async () => {
+  const src = readFileSync(resolve(root, "examples/rosetta/01_math_algorithms.nori"), "utf8");
+  assert.equal(checkSource(src).status, "ok");
+  const ast = parse(src).ast;
+  const gcd = await runModule(ast, { fn: "gcd", args: [{ t: "i64", v: 48n }, { t: "i64", v: 18n }], preferWasm: false });
+  const fact = await runModule(ast, { fn: "factorial", args: [{ t: "i64", v: 5n }], preferWasm: false });
+  assert.equal(gcd.ok, true, gcd.error);
+  assert.equal(fact.ok, true, fact.error);
+  assert.equal(gcd.value.v, 6n);
+  assert.equal(fact.value.v, 120n);
+});
+
+test("DbRead tenant capability and batched query verify", () => {
+  const src = readFileSync(resolve(root, "examples/rosetta/06_databases_sql.nori"), "utf8");
+  const result = checkSource(src);
+  assert.equal(result.status, "ok", JSON.stringify(result.diagnostics));
+  const parsed = parse(src);
+  assert.ok(parsed.ast.decls.some((d) => d.kind === "query" && d.op === "upsert"));
+  assert.ok(parsed.ast.decls.some((d) => d.kind === "query" && (d.joins ?? []).length > 0));
+});
+
+test("HMAC-SHA256 webhook sign and verify", async () => {
+  const src = readFileSync(resolve(root, "examples/rosetta/08_web_apis_security.nori"), "utf8");
+  assert.equal(checkSource(src).status, "ok");
+  const ast = parse(src).ast;
+  const key = { t: "secret", v: { t: "str", v: "key" } };
+  const body = { t: "str", v: "The quick brown fox jumps over the lazy dog" };
+  const signed = await runModule(ast, { fn: "sign_webhook", args: [key, body], preferWasm: false });
+  assert.equal(signed.ok, true, signed.error);
+  assert.equal(signed.value.v, "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+  const verified = await runModule(ast, {
+    fn: "verify_webhook",
+    args: [key, body, { t: "str", v: signed.value.v }],
+    preferWasm: false,
+  });
+  assert.equal(verified.value.v, true);
+});
+
+test("frame stats and durable 10k sim", async () => {
+  const ds = readFileSync(resolve(root, "examples/rosetta/07_data_science_r.nori"), "utf8");
+  const mean = await runModule(parse(ds).ast, {
+    fn: "mean_xs",
+    args: [{ t: "slice_f64", v: [1, 2, 3, 4] }],
+    preferWasm: false,
+  });
+  assert.equal(mean.value.v, 2.5);
+  const ai = readFileSync(resolve(root, "examples/rosetta/09_ai_durable_sim.nori"), "utf8");
+  assert.equal(checkSource(ai).status, "ok");
+  const report = runSim(parse(ai).ast);
+  assert.equal(report.runs, 10000);
+  assert.equal(report.doubleCharges, 0);
+  assert.equal(report.ok, true);
+});

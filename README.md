@@ -12,6 +12,7 @@ Nori is an AI-native programming language. Models write flat SSA; the same zero-
 | Browser playground | `apps/playground` |
 | Spec (&lt;1,500 tokens), GBNF, `llms.txt` | `spec/` |
 | Examples | `examples/*.nori` |
+| Cross-language Rosetta library | `examples/rosetta/` |
 
 ## Quick start
 
@@ -24,6 +25,7 @@ npm run playground
 
 ```bash
 node packages/cli/dist/main.js check examples/01-numeric.nori
+node packages/cli/dist/main.js check examples/rosetta/01_math_algorithms.nori
 node packages/cli/dist/main.js check --json examples/05-break-secret.nori
 node packages/cli/dist/main.js build examples/01-numeric.nori -o /tmp/numeric.nrb
 node packages/cli/dist/main.js run examples/01-numeric.nori --fn taxed
@@ -94,9 +96,10 @@ Tools: `nori_spec`, `nori_check`, `nori_build_and_run`, `nori_simulate`, `nori_h
 ### LLM adoption
 
 1. Put `spec/llms.txt` and `spec/NORI-SPEC.md` in the model context.
-2. Optionally constrain decoding with `spec/nori.gbnf`.
-3. Call `nori_check`. If `status=error`, feed `diagnostics[].fix_hint` back to the model.
-4. On success, `nori_build_and_run` or `nori_simulate`.
+2. Use `examples/rosetta/` and `examples/rosetta/dataset.jsonl` as few-shot translations from Python, JS/TS, Rust, Go, C, SQL, and R.
+3. Optionally constrain decoding with `spec/nori.gbnf`.
+4. Call `nori_check`. If `status=error`, feed `diagnostics[].fix_hint` back to the model.
+5. On success, `nori_build_and_run` or `nori_simulate`.
 
 ## Playground
 
@@ -108,4 +111,4 @@ Open http://127.0.0.1:4173. Six presets include two “Break It” demos. Tabs: 
 
 ## Tests
 
-`npm test` runs core unit/integration tests (binary round-trip, verifier codes, real Wasm execution, durable sim), CLI tests, and an MCP stdio session.
+`npm test` runs core unit/integration tests (binary round-trip, verifier codes, real Wasm execution, durable sim), CLI tests including `nori check` over every `examples/rosetta/*.nori` file, and an MCP stdio session.

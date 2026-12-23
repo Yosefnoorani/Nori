@@ -1,6 +1,6 @@
 root ::= module
 module ::= decl*
-decl ::= mod-decl | intent | cap-decl | schema-decl | table-decl | query-decl | connector-decl | fn-decl | sim-decl | compat-decl
+decl ::= mod-decl | intent | cap-decl | schema-decl | table-decl | query-decl | frame-decl | route-decl | connector-decl | fn-decl | sim-decl | compat-decl
 
 mod-decl ::= "mod" ident
 intent ::= "@intent" string
@@ -13,8 +13,11 @@ flag ::= "pk" | "tenant"
 
 query-decl ::= "query" ident "(" params? ")" "->" ident "{" query-body "}"
 query-body ::= select-body | insert-body
-select-body ::= "select" ident ("," ident)* "from" ident ("where" pred ("and" pred)*)?
-insert-body ::= "insert" "into" ident "(" ident ("," ident)* ")" "values" "(" value ("," value)* ")"
+select-body ::= "select" ident ("," ident)* "from" ident select-tail*
+select-tail ::= "where" pred ("and" pred)* | "join" ident "on" ident "=" ident | "group" "by" ident ("," ident)* | "order" "by" ident ("asc" | "desc")? | "limit" number | "offset" number
+insert-body ::= ("insert" | "upsert") "into" ident "(" ident ("," ident)* ")" "values" "(" value ("," value)* ")"
+frame-decl ::= "frame" ident "{" field* "}"
+route-decl ::= "route" ident "{" "method" string "path" string "handler" ident "}"
 pred ::= ident "=" value
 value ::= "$" ident | "ctx.tenant" | string | number | ident
 
@@ -37,7 +40,8 @@ ret ::= "ret" operand?
 br ::= "br_if" operand ident
 label ::= "label" ident
 side ::= sideop args
-opcode ::= "add.f64" | "sub.f64" | "mul.f64" | "div.f64" | "add.i64" | "sub.i64" | "mul.i64" | "lt.f64" | "gt.f64" | "eq.i64" | "fold.add.f64" | "call" | "try" | sideop | ai
+opcode ::= "add.f64" | "sub.f64" | "mul.f64" | "div.f64" | "add.i64" | "sub.i64" | "mul.i64" | "lt.f64" | "gt.f64" | "eq.i64" | "fold.add.f64" | "call" | "try" | "phi" | stdlib | sideop | ai
+stdlib ::= "clamp.f64" | "lerp.f64" | "min.f64" | "max.f64" | "slice.map" | "slice.filter" | "slice.reduce" | "str.split" | "json.parse" | "result.ok" | "result.err" | "async.fanout" | "db.query_batch" | "stats.mean" | "frame.filter" | "hmac.sha256" | "rag.retrieve" | ident
 sideop ::= "log" | "net.post" | "db.query"
 ai ::= "ai.infer" "<" ident ">"
 args ::= operand*
@@ -47,9 +51,9 @@ sim-item ::= "@runs" "(" number ")" | "@seed" "(" number ")" | faults | "target"
 faults ::= "@faults" "(" "timeout" "=" number "," "crash" "=" number "," "deadlock" "=" number ")"
 compat-decl ::= "@compat" "(" ident "->" ident ")"
 
-type ::= prim | "secret" "<" type ">" | "result" "<" type "," type ">" | "slice" "<" type ">" | "LlmCap" "<" number "," number ">" | "Table" "<" ident ">" | "Domain" | ident
+type ::= prim | "secret" "<" type ">" | "result" "<" type "," type ">" | "slice" "<" type ">" | "LlmCap" "<" number "," number ">" | "Table" "<" ident ">" | "DbRead" "<" ident ("," "tenant" "=" "ctx.tenant")? ">" | "frame" | "Domain" | ident
 prim ::= "f64" | "i64" | "bool" | "str"
-operand ::= ssa | ident | number | string | "true" | "false" | "ctx.tenant"
+operand ::= ssa | ident | number | string | "true" | "false" | "ctx.tenant" | "na"
 ssa ::= "%" [0-9]+
 expr ::= operand (">=" | "<=" | ">" | "<" | "==") operand
 

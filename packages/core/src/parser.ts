@@ -6,6 +6,8 @@ import type {
 } from "./ast.js";
 import { lex, LexError, type Token } from "./lexer.js";
 import { diag, type Diagnostic } from "./diagnostics.js";
+import { ALL_OPS } from "./builtins.js";
+import type { FrameNode, QueryJoin, QueryOrder, RouteNode } from "./ast.js";
 
 export class ParseError extends Error {
   constructor(message: string, readonly line: number) {
@@ -13,14 +15,7 @@ export class ParseError extends Error {
   }
 }
 
-const OPS = new Set<string>([
-  "add.f64", "sub.f64", "mul.f64", "div.f64",
-  "add.i64", "sub.i64", "mul.i64",
-  "lt.f64", "gt.f64", "eq.i64",
-  "fold.add.f64",
-  "call", "try",
-  "log", "net.post", "db.query", "ai.infer",
-]);
+const OPS = ALL_OPS;
 
 const SIDE = new Set(["log", "net.post", "db.query", "ai.infer"]);
 
@@ -95,7 +90,7 @@ class Parser {
     const t = this.peek();
     if (t.kind === "attr") return true;
     if (t.kind !== "ident") return false;
-    return ["mod", "cap", "schema", "table", "query", "connector", "fn", "sim"].includes(t.value);
+    return ["mod", "cap", "schema", "table", "query", "frame", "route", "connector", "fn", "sim"].includes(t.value);
   }
 
   private parseDecl(): TopLevel {
@@ -113,6 +108,8 @@ class Parser {
     if (this.at("ident", "schema")) return this.parseSchema();
     if (this.at("ident", "table")) return this.parseTable();
     if (this.at("ident", "query")) return this.parseQuery();
+    if (this.at("ident", "frame")) return this.parseFrame();
+    if (this.at("ident", "route")) return this.parseRoute();
     if (this.at("ident", "connector")) return this.parseConnector();
     if (this.at("ident", "fn") || this.at("attr")) return this.parseFn();
     if (this.at("ident", "sim")) return this.parseSim();
@@ -180,23 +177,56 @@ class Parser {
     this.eat("arrow");
     const table = this.eat("ident").value;
     this.eat("lbrace");
-    let op: "select" | "insert" = "select";
+    let op: "select" | "insert" | "upsert" = "select";
     let columns: string[] = [];
     const preds: QueryPred[] = [];
+    const joins: QueryJoin[] = [];
+    const groupBy: string[] = [];
+    const orderBy: QueryOrder[] = [];
+    let limit: number | null = null;
+    let offset: number | null = null;
     if (this.at("ident", "select")) {
       this.eat("ident", "select");
       columns.push(this.eat("ident").value);
       while (this.match("comma")) columns.push(this.eat("ident").value);
       this.eat("ident", "from");
       const from = this.eat("ident").value;
-      if (from !== table) throw new ParseError(`query returns ${table} but selects from ${from}`, line);
+        if (from !== table) throw new ParseError(`query returns ${table} but selects from ${from}`, line);
       if (this.matchIdent("where")) {
         preds.push(this.parsePred());
         while (this.matchIdent("and")) preds.push(this.parsePred());
       }
-    } else if (this.at("ident", "insert")) {
-      op = "insert";
-      this.eat("ident", "insert");
+      while (this.at("ident", "join") || this.at("ident", "where") || this.at("ident", "group") || this.at("ident", "order") || this.at("ident", "limit") || this.at("ident", "offset")) {
+        if (this.matchIdent("where")) {
+          preds.push(this.parsePred());
+          while (this.matchIdent("and")) preds.push(this.parsePred());
+          continue;
+        }
+        if (this.matchIdent("join")) {
+          const jt = this.eat("ident");
+          this.eat("ident", "on");
+          const left = this.eat("ident").value;
+          this.eat("eq");
+          const right = this.eat("ident").value;
+          joins.push({ table: jt.value, left, right, line: jt.line });
+        } else if (this.matchIdent("group")) {
+          this.eat("ident", "by");
+          groupBy.push(this.eat("ident").value);
+          while (this.match("comma")) groupBy.push(this.eat("ident").value);
+        } else if (this.matchIdent("order")) {
+          this.eat("ident", "by");
+          const col = this.eat("ident");
+          let dir: "asc" | "desc" = "asc";
+          if (this.at("ident", "asc") || this.at("ident", "desc")) dir = this.eat("ident").value as "asc" | "desc";
+          orderBy.push({ column: col.value, dir, line: col.line });
+        } else if (this.matchIdent("limit")) {
+          limit = Number(this.eat("number").value);
+        } else if (this.matchIdent("offset")) {
+          offset = Number(this.eat("number").value);
+        }
+      }
+    } else if (this.at("ident", "insert") || this.at("ident", "upsert")) {
+      op = this.eat("ident").value as "insert" | "upsert";
       this.eat("ident", "into");
       const into = this.eat("ident").value;
       if (into !== table) throw new ParseError(`query returns ${table} but inserts into ${into}`, line);
@@ -219,10 +249,34 @@ class Parser {
         else preds.push({ kind: "eq_lit", column: col, value: v, line });
       }
     } else {
-      throw new ParseError("query body must start with select or insert", this.peek().line);
+      throw new ParseError("query body must start with select, insert, or upsert", this.peek().line);
     }
     this.eat("rbrace");
-    return { kind: "query", name, params, table, op, columns, preds, line };
+    return { kind: "query", name, params, table, op, columns, preds, joins, groupBy, orderBy, limit, offset, line };
+  }
+
+  private parseFrame(): FrameNode {
+    const line = this.eat("ident", "frame").line;
+    const name = this.eat("ident").value;
+    this.eat("lbrace");
+    const columns: FieldNode[] = [];
+    while (!this.at("rbrace") && !this.at("eof")) columns.push(this.parseField(false));
+    this.eat("rbrace");
+    return { kind: "frame", name, columns, line };
+  }
+
+  private parseRoute(): RouteNode {
+    const line = this.eat("ident", "route").line;
+    const name = this.eat("ident").value;
+    this.eat("lbrace");
+    this.eat("ident", "method");
+    const method = this.eat("string").value;
+    this.eat("ident", "path");
+    const path = this.eat("string").value;
+    this.eat("ident", "handler");
+    const handler = this.eat("ident").value;
+    this.eat("rbrace");
+    return { kind: "route", name, method, path, handler, line };
   }
 
   private parseValueToken(): string {
@@ -355,7 +409,7 @@ class Parser {
       const t = this.peek();
       if (t.kind === "eof" || t.kind === "lbrace") break;
       // stop if next decl-like
-      if (t.kind === "ident" && ["mod", "cap", "schema", "table", "query", "connector", "fn", "sim"].includes(t.value) && parts.length > 0) break;
+      if (t.kind === "ident" && ["mod", "cap", "schema", "table", "query", "frame", "route", "connector", "fn", "sim"].includes(t.value) && parts.length > 0) break;
       parts.push(t.value);
       this.i++;
       if (this.at("lbrace")) break;
@@ -451,12 +505,23 @@ class Parser {
       this.eat("rangle");
       return { kind: "llmcap", maxCost, timeoutMs, line: t.line };
     }
-    if (this.matchIdent("Table")) {
+    if (this.matchIdent("Table") || this.matchIdent("DbRead")) {
       this.eat("langle");
       const table = this.eat("ident").value;
+      if (this.match("comma")) {
+        this.eat("ident", "tenant");
+        this.eat("eq");
+        if (this.at("ident", "ctx.tenant")) this.eat("ident");
+        else {
+          this.eat("ident", "ctx");
+          this.eat("dot");
+          this.eat("ident", "tenant");
+        }
+      }
       this.eat("rangle");
       return { kind: "tablecap", table, line: t.line };
     }
+    if (this.matchIdent("frame")) return { kind: "named", name: "frame", line: t.line };
     if (this.matchIdent("Domain")) return { kind: "domain", line: t.line };
     if (this.at("ident") && ["f64", "i64", "bool", "str"].includes(t.value)) {
       this.i++;
@@ -557,6 +622,10 @@ class Parser {
     if (t.kind === "ident" && (t.value === "true" || t.value === "false")) {
       this.i++;
       return { kind: "bool", value: t.value === "true", line: t.line };
+    }
+    if (t.kind === "ident" && t.value === "na") {
+      this.i++;
+      return { kind: "name", name: "na", line: t.line };
     }
     if (t.kind === "ident" && t.value === "ctx.tenant") {
       this.i++;

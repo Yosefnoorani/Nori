@@ -1,0 +1,112 @@
+mod databases_sql
+
+@intent "Structured SQL, pagination, upsert, tenant isolation, and batched reads"
+
+table charges {
+  id: str pk
+  tenant: str tenant
+  customer: str
+  amount: f64
+}
+
+table customers {
+  id: str pk
+  tenant: str tenant
+  name: str
+}
+
+query select_charges() -> charges {
+  select id, tenant, customer, amount from charges where tenant = ctx.tenant
+}
+
+query where_customer(customer: str) -> charges {
+  select id, amount from charges where customer = $customer and tenant = ctx.tenant
+}
+
+query join_customer() -> charges {
+  select id, customer, amount from charges where tenant = ctx.tenant join customers on customer = id
+}
+
+query group_customer() -> charges {
+  select customer, amount from charges where tenant = ctx.tenant group by customer
+}
+
+query order_amount() -> charges {
+  select id, amount from charges where tenant = ctx.tenant order by amount desc
+}
+
+query page_charges() -> charges {
+  select id, amount from charges where tenant = ctx.tenant order by amount desc limit 2 offset 0
+}
+
+query get_charge(id: str) -> charges {
+  select id, tenant, customer, amount from charges where id = $id and tenant = ctx.tenant
+}
+
+query upsert_charge(id: str, customer: str, amount: f64) -> charges {
+  upsert into charges (id, tenant, customer, amount) values ($id, ctx.tenant, $customer, $amount)
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn list_charges(cap charges: Table<charges>) -> charges
+{
+  %0 = db.query select_charges
+  ret %0
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn filter_customer(cap charges: Table<charges>, customer: str) -> charges
+{
+  %0 = db.query where_customer customer
+  ret %0
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn joined_charges(cap charges: Table<charges>) -> slice<f64>
+{
+  %0 = db.query join_customer
+  ret %0
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn grouped_charges(cap charges: Table<charges>) -> slice<f64>
+{
+  %0 = db.query group_customer
+  ret %0
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn ordered_charges(cap charges: Table<charges>) -> slice<f64>
+{
+  %0 = db.query order_amount
+  ret %0
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn paginated_charges(cap charges: Table<charges>) -> slice<f64>
+{
+  %0 = db.query page_charges
+  ret %0
+}
+
+@mode(mem=own, fx=db_write, conc=async)
+fn save_charge(cap charges: Table<charges>, id: str, customer: str, amount: f64) -> charges
+  @pre amount > 0.0
+{
+  %0 = db.query upsert_charge id customer amount
+  ret %0
+}
+
+@mode(mem=arena, fx=db_read, conc=async)
+fn tenant_reads(cap charges: DbRead<charges, tenant=ctx.tenant>, id: str) -> charges
+{
+  %0 = db.query get_charge id
+  ret %0
+}
+
+@mode(mem=arena, fx=db_read, conc=async)
+fn batch_charges(cap charges: DbRead<charges, tenant=ctx.tenant>, ids: slice<str>) -> slice<f64>
+{
+  %0 = db.query_batch get_charge ids
+  ret %0
+}

@@ -19,3 +19,6 @@
 
 ## Spec
 See `NORI-SPEC.md` and `nori.gbnf`.
+
+## Rosetta examples
+`examples/rosetta/` maps Python, JavaScript/TypeScript, Rust, Go, C, SQL, and R patterns onto Nori. Each `.nori` file must pass `nori check`. Few-shot rows live in `examples/rosetta/dataset.jsonl`.

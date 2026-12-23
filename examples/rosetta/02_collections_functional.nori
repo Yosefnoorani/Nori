@@ -1,0 +1,125 @@
+mod collections
+
+@intent "Functional collection operations from Python, JavaScript, and Rust"
+
+@mode(mem=own, fx=pure, conc=async)
+fn double(x: f64) -> f64
+{
+  %0 = mul.f64 x 2.0
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn positive(x: f64) -> bool
+{
+  %0 = gt.f64 x 0.0
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn add2(acc: f64, x: f64) -> f64
+{
+  %0 = add.f64 acc x
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn key_of(x: f64) -> str
+{
+  %0 = gt.f64 x 0.0
+  br_if %0 pos
+  ret "neg"
+  label pos
+  ret "pos"
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(x: f64) -> slice<f64>
+{
+  %0 = slice.f64 x
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn map_double(xs: slice<f64>) -> slice<f64>
+{
+  %0 = slice.map xs double
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn filter_positive(xs: slice<f64>) -> slice<f64>
+{
+  %0 = slice.filter xs positive
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn reduce_sum(xs: slice<f64>) -> f64
+{
+  %0 = slice.reduce xs add2 0.0
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn zip2(a: slice<f64>, b: slice<f64>) -> slice<f64>
+{
+  %0 = slice.zip a b
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn flat_wrap(xs: slice<f64>) -> slice<f64>
+{
+  %0 = slice.flat_map xs wrap
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn group_sign(xs: slice<f64>) -> slice<f64>
+{
+  %0 = slice.group_by xs key_of
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn sort_xs(xs: slice<f64>) -> slice<f64>
+{
+  %0 = slice.sort xs
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn dedup_xs(xs: slice<f64>) -> slice<f64>
+{
+  %0 = slice.dedup xs
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn chunk_xs(xs: slice<f64>) -> slice<f64>
+{
+  %0 = slice.chunk xs 2
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn any_positive(xs: slice<f64>) -> bool
+{
+  %0 = slice.any xs positive
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn all_positive(xs: slice<f64>) -> bool
+{
+  %0 = slice.all xs positive
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn fold_sum(xs: slice<f64>) -> f64
+{
+  %0 = fold.add.f64 xs
+  ret %0
+}

@@ -1,0 +1,63 @@
+mod ai_durable
+
+@intent "Durable workflows, budgeted inference, RAG retrieval, and deterministic fault simulation"
+
+schema Answer {
+  text: str
+}
+
+table charges {
+  id: str pk
+  tenant: str tenant
+  customer: str
+  amount: f64
+}
+
+query get_charge(id: str) -> charges {
+  select id, tenant, customer, amount from charges where id = $id and tenant = ctx.tenant
+}
+
+query insert_charge(id: str, customer: str, amount: f64) -> charges {
+  insert into charges (id, tenant, customer, amount) values ($id, ctx.tenant, $customer, $amount)
+}
+
+@mode(mem=own, fx=db_write, conc=async)
+@policy(timeout=5000, retry=2, circuit_breaker=5)
+@durable
+fn charge_once(cap charges: Table<charges>, id: str, customer: str, amount: f64) -> f64
+  @pre amount > 0.0
+  @post result >= 0.0
+{
+  %0 = db.query get_charge id
+  %1 = db.query insert_charge id customer amount
+  ret amount
+}
+
+@mode(mem=own, fx=net, conc=async)
+fn answer(cap llm: LlmCap<0.02, 3000>, prompt: str) -> Answer
+{
+  %0 = ai.infer<Answer> prompt
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn nearest_docs(query: slice<f64>, docs: slice<f64>) -> slice<str>
+{
+  %0 = rag.retrieve query docs
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn similar(a: slice<f64>, b: slice<f64>) -> f64
+{
+  %0 = vec.cosine a b
+  ret %0
+}
+
+sim charge_faults {
+  @runs(10000)
+  @seed(7)
+  @faults(timeout=0.05, crash=0.02, deadlock=0.03)
+  target charge_once
+  durable true
+}

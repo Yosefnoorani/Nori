@@ -1,0 +1,99 @@
+mod data_science
+
+@intent "DataFrame and statistics operations from R, Pandas, and NumPy"
+
+frame sales {
+  region: str
+  amount: f64
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn filter_sales(df: frame) -> frame
+{
+  %0 = frame.filter df "amount" 5.0
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn select_amount(df: frame) -> slice<f64>
+{
+  %0 = frame.select df "amount"
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn mutate_amount(df: frame) -> frame
+{
+  %0 = frame.mutate df "amount" 1.1
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn summarize_amount(df: frame) -> f64
+{
+  %0 = frame.summarize df "amount"
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn mean_xs(xs: slice<f64>) -> f64
+{
+  %0 = stats.mean xs
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn median_xs(xs: slice<f64>) -> f64
+{
+  %0 = stats.median xs
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn stddev_xs(xs: slice<f64>) -> f64
+{
+  %0 = stats.stddev xs
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn percentile_xs(xs: slice<f64>) -> f64
+{
+  %0 = stats.percentile xs 90.0
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn fill_missing(xs: slice<f64>) -> slice<f64>
+{
+  %0 = na.fill xs 0.0
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn is_missing(x: f64) -> bool
+{
+  %0 = na.is x
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn correlate(a: slice<f64>, b: slice<f64>) -> f64
+{
+  %0 = stats.corr a b
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn linear_fit(a: slice<f64>, b: slice<f64>) -> str
+{
+  %0 = stats.linreg a b
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn rolling_mean(xs: slice<f64>) -> slice<f64>
+{
+  %0 = stats.rolling_mean xs 3
+  ret %0
+}

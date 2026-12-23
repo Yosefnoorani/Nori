@@ -1,0 +1,131 @@
+mod math_algorithms
+
+@intent "Classic math and algorithms from C, Rust, and Python, in Nori SSA"
+
+@mode(mem=own, fx=pure, conc=simd)
+fn taxed(price: f64, rate: f64) -> f64
+  @pre price >= 0.0
+  @post result >= 0.0
+{
+  %0 = mul.f64 price rate
+  %1 = add.f64 price %0
+  ret %1
+}
+
+@mode(mem=own, fx=pure, conc=simd)
+fn clamp(x: f64, lo: f64, hi: f64) -> f64
+{
+  %0 = clamp.f64 x lo hi
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=simd)
+fn lerp(a: f64, b: f64, t: f64) -> f64
+{
+  %0 = lerp.f64 a b t
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=simd)
+fn min2(a: f64, b: f64) -> f64
+{
+  %0 = min.f64 a b
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=simd)
+fn max2(a: f64, b: f64) -> f64
+{
+  %0 = max.f64 a b
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn gcd(a: i64, b: i64) -> i64
+{
+  label head
+  %0 = phi a %1
+  %1 = phi b %3
+  %2 = eq.i64 %1 0
+  br_if %2 done
+  %3 = rem.i64 %0 %1
+  %4 = eq.i64 0 0
+  br_if %4 head
+  label done
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn factorial(n: i64) -> i64
+  @pre n >= 0
+{
+  label head
+  %0 = phi 1 %3
+  %1 = phi n %4
+  %2 = eq.i64 %1 0
+  br_if %2 done
+  %3 = mul.i64 %0 %1
+  %4 = sub.i64 %1 1
+  %5 = eq.i64 0 0
+  br_if %5 head
+  label done
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn fibonacci(n: i64) -> i64
+  @pre n >= 0
+{
+  label head
+  %0 = phi 0 %4
+  %1 = phi 1 %5
+  %2 = phi n %6
+  %3 = eq.i64 %2 0
+  br_if %3 done
+  %4 = add.i64 %1 0
+  %5 = add.i64 %0 %1
+  %6 = sub.i64 %2 1
+  %7 = eq.i64 0 0
+  br_if %7 head
+  label done
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn power(base: i64, exp: i64) -> i64
+  @pre exp >= 0
+{
+  label head
+  %0 = phi 1 %3
+  %1 = phi exp %4
+  %2 = eq.i64 %1 0
+  br_if %2 done
+  %3 = mul.i64 %0 base
+  %4 = sub.i64 %1 1
+  %5 = eq.i64 0 0
+  br_if %5 head
+  label done
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn moving_average(xs: slice<f64>) -> f64
+{
+  %0 = stats.rolling_mean xs 3
+  %1 = stats.mean %0
+  ret %1
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn dot(a: slice<f64>, b: slice<f64>) -> f64
+{
+  %0 = vec.dot a b
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn checksum(xs: slice<f64>) -> f64
+{
+  %0 = fold.add.f64 xs
+  ret %0
+}

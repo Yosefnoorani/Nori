@@ -36,13 +36,7 @@ export type Operand =
   | { kind: "str"; value: string; line: number }
   | { kind: "ctx_tenant"; line: number };
 
-export type Opcode =
-  | "add.f64" | "sub.f64" | "mul.f64" | "div.f64"
-  | "add.i64" | "sub.i64" | "mul.i64"
-  | "lt.f64" | "gt.f64" | "eq.i64"
-  | "fold.add.f64"
-  | "call" | "try"
-  | "log" | "net.post" | "db.query" | "ai.infer";
+export type Opcode = string;
 
 export interface AssignInstr {
   kind: "assign";
@@ -136,14 +130,48 @@ export type QueryPred =
   | { kind: "eq_tenant"; column: string; line: number }
   | { kind: "eq_lit"; column: string; value: string; line: number };
 
+export interface QueryJoin {
+  table: string;
+  left: string;
+  right: string;
+  line: number;
+}
+
+export interface QueryOrder {
+  column: string;
+  dir: "asc" | "desc";
+  line: number;
+}
+
 export interface QueryNode {
   kind: "query";
   name: string;
   params: ParamNode[];
   table: string;
-  op: "select" | "insert";
+  op: "select" | "insert" | "upsert";
   columns: string[];
   preds: QueryPred[];
+  joins: QueryJoin[];
+  groupBy: string[];
+  orderBy: QueryOrder[];
+  limit: number | null;
+  offset: number | null;
+  line: number;
+}
+
+export interface FrameNode {
+  kind: "frame";
+  name: string;
+  columns: FieldNode[];
+  line: number;
+}
+
+export interface RouteNode {
+  kind: "route";
+  name: string;
+  method: string;
+  path: string;
+  handler: string;
   line: number;
 }
 
@@ -192,6 +220,8 @@ export type TopLevel =
   | SchemaNode
   | TableNode
   | QueryNode
+  | FrameNode
+  | RouteNode
   | ConnectorNode
   | FnNode
   | SimNode

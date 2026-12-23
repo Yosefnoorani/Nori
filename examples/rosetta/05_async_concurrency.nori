@@ -1,0 +1,68 @@
+mod async_concurrency
+
+@intent "Async fan-out, rate limits, actors, and retry policy from Go, JavaScript, Rust, and Erlang"
+
+@mode(mem=own, fx=pure, conc=async)
+fn square(x: f64) -> f64
+{
+  %0 = mul.f64 x x
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn spawn_square(x: f64) -> f64
+{
+  %0 = async.spawn square x
+  %1 = async.await %0
+  ret %1
+}
+
+@mode(mem=arena, fx=alloc, conc=async)
+fn fanout_squares(a: f64, b: f64, c: f64) -> slice<f64>
+{
+  %0 = async.fanout square a b c
+  ret %0
+}
+
+@mode(mem=arena, fx=alloc, conc=async)
+fn fanin_sum(a: f64, b: f64, c: f64) -> f64
+{
+  %0 = async.fanout square a b c
+  %1 = fold.add.f64 %0
+  ret %1
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn allow_request(used: f64, budget: f64) -> bool
+{
+  %0 = rate.limit used budget
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn actor_roundtrip(msg: str) -> str
+{
+  %0 = actor.send msg
+  %1 = actor.recv %0
+  ret %1
+}
+
+@mode(mem=own, fx=pure, conc=async)
+@policy(timeout=2000, retry=3, circuit_breaker=5)
+fn retry_square(x: f64) -> f64
+{
+  %0 = policy.retry square x
+  ret %0
+}
+
+connector payments {
+  domain payments
+}
+
+@mode(mem=own, fx=net, conc=async)
+@policy(timeout=5000, retry=2, circuit_breaker=5)
+fn post_with_breaker(cap payments: Domain, body: str) -> str
+{
+  %0 = net.post payments "https://pay.example/charge" body
+  ret %0
+}

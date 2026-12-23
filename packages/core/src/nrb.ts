@@ -19,7 +19,7 @@ export interface NrbModule {
 }
 
 const TYPE_TAG = { prim: 1, secret: 2, result: 3, slice: 4, named: 5, llmcap: 6, tablecap: 7, domain: 8 } as const;
-const DECL_TAG = { mod: 1, intent: 2, cap: 3, schema: 4, table: 5, query: 6, connector: 7, fn: 8, sim: 9, compat: 10 } as const;
+const DECL_TAG = { mod: 1, intent: 2, cap: 3, schema: 4, table: 5, query: 6, connector: 7, fn: 8, sim: 9, compat: 10, frame: 11, route: 12 } as const;
 const OPND_TAG = { ssa: 1, name: 2, f64: 3, i64: 4, bool: 5, str: 6, ctx_tenant: 7 } as const;
 const INSTR_TAG = { assign: 1, ret: 2, br_if: 3, label: 4, side: 5 } as const;
 
@@ -303,6 +303,16 @@ function writeQuery(w: ByteWriter, q: QueryNode): void {
   for (const c of q.columns) w.str(c);
   w.uleb(q.preds.length);
   for (const p of q.preds) writePred(w, p);
+  w.uleb((q.joins ?? []).length);
+  for (const j of q.joins ?? []) { w.str(j.table); w.str(j.left); w.str(j.right); w.uleb(j.line); }
+  w.uleb((q.groupBy ?? []).length);
+  for (const g of q.groupBy ?? []) w.str(g);
+  w.uleb((q.orderBy ?? []).length);
+  for (const o of q.orderBy ?? []) { w.str(o.column); w.str(o.dir); w.uleb(o.line); }
+  w.u8(q.limit == null ? 0 : 1);
+  if (q.limit != null) w.uleb(q.limit);
+  w.u8(q.offset == null ? 0 : 1);
+  if (q.offset != null) w.uleb(q.offset);
   w.uleb(q.line);
 }
 function readQuery(r: ByteReader): QueryNode {
@@ -311,14 +321,25 @@ function readQuery(r: ByteReader): QueryNode {
   const params: ParamNode[] = [];
   for (let i = 0; i < pn; i++) params.push(readParam(r));
   const table = r.str();
-  const op = r.str() as "select" | "insert";
+  const op = r.str() as "select" | "insert" | "upsert";
   const cn = r.uleb();
   const columns: string[] = [];
   for (let i = 0; i < cn; i++) columns.push(r.str());
   const pr = r.uleb();
   const preds: QueryPred[] = [];
   for (let i = 0; i < pr; i++) preds.push(readPred(r));
-  return { kind: "query", name, params, table, op, columns, preds, line: r.uleb() };
+  const jn = r.uleb();
+  const joins = [];
+  for (let i = 0; i < jn; i++) joins.push({ table: r.str(), left: r.str(), right: r.str(), line: r.uleb() });
+  const gn = r.uleb();
+  const groupBy: string[] = [];
+  for (let i = 0; i < gn; i++) groupBy.push(r.str());
+  const on = r.uleb();
+  const orderBy = [];
+  for (let i = 0; i < on; i++) orderBy.push({ column: r.str(), dir: r.str() as "asc" | "desc", line: r.uleb() });
+  const limit = r.u8() === 1 ? r.uleb() : null;
+  const offset = r.u8() === 1 ? r.uleb() : null;
+  return { kind: "query", name, params, table, op, columns, preds, joins, groupBy, orderBy, limit, offset, line: r.uleb() };
 }
 function writeSim(w: ByteWriter, s: SimNode): void {
   w.str(s.name);
@@ -353,6 +374,15 @@ function writeDecl(w: ByteWriter, d: TopLevel, hashes: FunctionHash[]): void {
     case "schema": writeSchema(w, d); break;
     case "table": writeTable(w, d); break;
     case "query": writeQuery(w, d); break;
+    case "frame":
+      w.str(d.name);
+      w.uleb(d.columns.length);
+      for (const c of d.columns) writeField(w, c);
+      w.uleb(d.line);
+      break;
+    case "route":
+      w.str(d.name); w.str(d.method); w.str(d.path); w.str(d.handler); w.uleb(d.line);
+      break;
     case "connector":
       w.str(d.name); w.str(d.domain); w.u8(d.allowSecrets ? 1 : 0); w.uleb(d.line); break;
     case "fn": {
@@ -391,6 +421,14 @@ function readDecl(r: ByteReader): TopLevel {
     }
     case 9: return readSim(r);
     case 10: return { kind: "compat", from: r.str(), to: r.str(), line: r.uleb() };
+    case 11: {
+      const name = r.str();
+      const n = r.uleb();
+      const columns: FieldNode[] = [];
+      for (let i = 0; i < n; i++) columns.push(readField(r));
+      return { kind: "frame", name, columns, line: r.uleb() };
+    }
+    case 12: return { kind: "route", name: r.str(), method: r.str(), path: r.str(), handler: r.str(), line: r.uleb() };
     default: throw new Error(`nrb: unknown decl tag ${tag}`);
   }
 }

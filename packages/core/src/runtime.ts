@@ -1,5 +1,7 @@
 import type { FnNode, Instr, ModuleAst, Operand, QueryNode } from "./ast.js";
 import { emitWasm, runWasmExport, wasmMagicOk } from "./wasm.js";
+import { evalStdlib, asList, asNums } from "./stdlib.js";
+import { isStdlibOp } from "./builtins.js";
 
 export type RuntimeValue =
   | { t: "f64"; v: number }
@@ -10,7 +12,9 @@ export type RuntimeValue =
   | { t: "result_ok"; v: RuntimeValue }
   | { t: "result_err"; v: RuntimeValue }
   | { t: "slice_f64"; v: number[] }
+  | { t: "slice"; v: RuntimeValue[] }
   | { t: "record"; v: Record<string, RuntimeValue> }
+  | { t: "na" }
   | { t: "null" };
 
 export interface HostState {
@@ -70,6 +74,7 @@ function resolve(op: Operand, env: Map<string, RuntimeValue>, ssa: Map<number, R
     return v;
   }
   if (op.kind === "name") {
+    if (op.name === "na") return { t: "na" };
     const v = env.get(op.name);
     if (!v) throw new Error(`unknown name ${op.name}`);
     return v;
@@ -102,7 +107,7 @@ function queryRows(q: QueryNode, args: RuntimeValue[], host: HostState): Runtime
     }
     return true;
   });
-  if (q.op === "insert") {
+  if (q.op === "insert" || q.op === "upsert") {
     const rec: Record<string, RuntimeValue> = {};
     q.columns.forEach((c, i) => {
       const pred = q.preds[i];
@@ -112,13 +117,65 @@ function queryRows(q: QueryNode, args: RuntimeValue[], host: HostState): Runtime
         rec[c] = args[idx] ?? { t: "null" };
       } else rec[c] = args[i] ?? { t: "null" };
     });
-    rows.push(rec);
+    if (q.op === "upsert") {
+      const pk = Object.keys(rec)[0];
+      const idx = pk ? rows.findIndex((r) => formatCell(r[pk]) === formatCell(rec[pk])) : -1;
+      if (idx >= 0) rows[idx] = rec;
+      else rows.push(rec);
+    } else {
+      rows.push(rec);
+    }
     host.tables[q.table] = rows;
     return { t: "record", v: rec };
   }
-  const first = match[0];
+  let out = match;
+  for (const j of q.joins ?? []) {
+    const right = host.tables[j.table] ?? [];
+    const joined: Array<Record<string, RuntimeValue>> = [];
+    for (const row of out) {
+      for (const other of right) {
+        const lv = row[j.left] ?? row[j.left.split(".").pop() ?? ""];
+        const rv = other[j.right] ?? other[j.right.split(".").pop() ?? ""];
+        const tenant = other.tenant;
+        if (tenant && tenant.t === "str" && tenant.v !== host.tenant) continue;
+        if (formatCell(lv) === formatCell(rv)) joined.push({ ...other, ...row });
+      }
+    }
+    out = joined;
+  }
+  if ((q.groupBy ?? []).length) {
+    const groups = new Map<string, Record<string, RuntimeValue>>();
+    for (const row of out) {
+      const key = (q.groupBy ?? []).map((c) => formatCell(row[c] ?? row[c.split(".").pop() ?? ""])).join("|");
+      if (!groups.has(key)) groups.set(key, row);
+    }
+    out = [...groups.values()];
+  }
+  if ((q.orderBy ?? []).length) {
+    const ord = q.orderBy[0]!;
+    out = [...out].sort((a, b) => {
+      const av = formatCell(a[ord.column] ?? a[ord.column.split(".").pop() ?? ""]);
+      const bv = formatCell(b[ord.column] ?? b[ord.column.split(".").pop() ?? ""]);
+      return ord.dir === "desc" ? bv.localeCompare(av) : av.localeCompare(bv);
+    });
+  }
+  const start = q.offset ?? 0;
+  const end = q.limit != null ? start + q.limit : undefined;
+  out = out.slice(start, end);
+  if ((q.joins ?? []).length || (q.groupBy ?? []).length || q.limit != null) {
+    return { t: "slice", v: out.map((r) => ({ t: "record", v: r })) };
+  }
+  const first = out[0];
   if (!first) return { t: "result_err", v: { t: "str", v: "not_found" } };
   return { t: "record", v: first };
+}
+
+function formatCell(v: RuntimeValue | undefined): string {
+  if (!v) return "";
+  if (v.t === "str") return v.v;
+  if (v.t === "f64") return String(v.v);
+  if (v.t === "i64") return v.v.toString();
+  return "";
 }
 
 function interpretFn(
@@ -136,6 +193,7 @@ function interpretFn(
     }
   }
   const ssa = new Map<number, RuntimeValue>();
+  const phiSeen = new Set<number>();
   const labels = new Map<string, number>();
   fn.body.forEach((ins, i) => { if (ins.kind === "label") labels.set(ins.name, i); });
   const queries = new Map(mod.decls.filter((d): d is QueryNode => d.kind === "query").map((q) => [q.name, q]));
@@ -184,6 +242,23 @@ function interpretFn(
       const a = asNumber(resolve(iargs[0]!, env, ssa, host));
       const b = asNumber(resolve(iargs[1]!, env, ssa, host));
       produced = { t: "bool", v: op === "lt.f64" ? a < b : a > b };
+    } else if (op === "lt.i64" || op === "gt.i64" || op === "div.i64" || op === "rem.i64") {
+      const a = resolve(iargs[0]!, env, ssa, host);
+      const b = resolve(iargs[1]!, env, ssa, host);
+      const av = a.t === "i64" ? a.v : BigInt(asNumber(a));
+      const bv = b.t === "i64" ? b.v : BigInt(asNumber(b));
+      if (op === "lt.i64") produced = { t: "bool", v: av < bv };
+      else if (op === "gt.i64") produced = { t: "bool", v: av > bv };
+      else if (op === "div.i64") produced = { t: "i64", v: bv === 0n ? 0n : av / bv };
+      else produced = { t: "i64", v: bv === 0n ? 0n : av % bv };
+    } else if (op === "phi") {
+      const dest = ins.kind === "assign" ? ins.dest : -1;
+      if (!phiSeen.has(dest)) {
+        phiSeen.add(dest);
+        produced = resolve(iargs[0]!, env, ssa, host);
+      } else {
+        produced = resolve(iargs[1]!, env, ssa, host);
+      }
     } else if (op === "eq.i64") {
       const a = resolve(iargs[0]!, env, ssa, host);
       const b = resolve(iargs[1]!, env, ssa, host);
@@ -192,7 +267,7 @@ function interpretFn(
       produced = { t: "bool", v: av === bv };
     } else if (op === "fold.add.f64") {
       const sl = resolve(iargs[0]!, env, ssa, host);
-      const arr = sl.t === "slice_f64" ? sl.v : [];
+      const arr = sl.t === "slice_f64" ? sl.v : sl.t === "slice" ? asNums(sl) : [];
       produced = { t: "f64", v: arr.reduce((s, x) => s + x, 0) };
     } else if (op === "call") {
       const name = iargs[0]?.kind === "name" ? iargs[0].name : "";
@@ -227,6 +302,26 @@ function interpretFn(
       produced = queryRows(q, qargs, host);
     } else if (op === "ai.infer") {
       produced = { t: "record", v: { schema: { t: "str", v: schema ?? "" }, text: { t: "str", v: "inferred" } } };
+    } else if (isStdlibOp(op)) {
+      const rawNames = iargs.map((a) => a.kind === "name" ? a.name : "");
+      const vals = iargs.map((a, i) => {
+        if (a.kind === "name" && fns.has(a.name)) return { t: "str" as const, v: a.name };
+        if (a.kind === "name" && queries.has(a.name)) return { t: "str" as const, v: a.name };
+        return resolve(a, env, ssa, host);
+      });
+      const got = evalStdlib(op, vals, rawNames, {
+        callFn: (name, cargs) => {
+          const callee = fns.get(name);
+          if (!callee) throw new Error(`unknown fn ${name}`);
+          return interpretFn(callee, mod, cargs, host);
+        },
+        queryBatch: (name, keys) => {
+          const q = queries.get(name);
+          if (!q) throw new Error(`unknown query ${name}`);
+          return { t: "slice", v: keys.map((k) => queryRows(q, [k], host)) };
+        },
+      });
+      if (got) produced = got;
     }
     if (ins.kind === "assign") ssa.set(ins.dest, produced);
     pc++;
@@ -243,6 +338,25 @@ export function defaultHost(): HostState {
           tenant: { t: "str", v: "t1" },
           customer: { t: "str", v: "cust_9" },
           amount: { t: "f64", v: 42 },
+        },
+        {
+          id: { t: "str", v: "ch_2" },
+          tenant: { t: "str", v: "t1" },
+          customer: { t: "str", v: "cust_9" },
+          amount: { t: "f64", v: 18 },
+        },
+        {
+          id: { t: "str", v: "ch_3" },
+          tenant: { t: "str", v: "t2" },
+          customer: { t: "str", v: "cust_2" },
+          amount: { t: "f64", v: 9 },
+        },
+      ],
+      customers: [
+        {
+          id: { t: "str", v: "cust_9" },
+          tenant: { t: "str", v: "t1" },
+          name: { t: "str", v: "Ada" },
         },
       ],
     },
@@ -267,7 +381,17 @@ export async function runModule(
     if (p.type.kind === "prim" && p.type.name === "f64") return { t: "f64" as const, v: 1 };
     if (p.type.kind === "prim" && p.type.name === "i64") return { t: "i64" as const, v: 1n };
     if (p.type.kind === "prim" && p.type.name === "bool") return { t: "bool" as const, v: true };
+    if (p.type.kind === "slice" && p.type.inner.kind === "prim" && p.type.inner.name === "str") {
+      return { t: "slice" as const, v: [{ t: "str" as const, v: "a" }, { t: "str" as const, v: "b" }] };
+    }
     if (p.type.kind === "slice") return { t: "slice_f64" as const, v: [1, 2, 3, 4] };
+    if (p.type.kind === "named" && p.type.name === "frame") {
+      return { t: "slice" as const, v: [
+        { t: "record" as const, v: { region: { t: "str" as const, v: "west" }, amount: { t: "f64" as const, v: 10 } } },
+        { t: "record" as const, v: { region: { t: "str" as const, v: "east" }, amount: { t: "f64" as const, v: 4 } } },
+      ] };
+    }
+    if (p.type.kind === "result") return { t: "result_ok" as const, v: { t: "f64" as const, v: 1 } };
     if (p.type.kind === "secret") return { t: "secret" as const, v: { t: "str" as const, v: "s3cr3t" } };
     return { t: "str" as const, v: "x" };
   });
@@ -324,6 +448,8 @@ export function formatValue(v: RuntimeValue | null): string {
   if (v.t === "str") return v.v;
   if (v.t === "secret") return "secret(… )";
   if (v.t === "slice_f64") return `[${v.v.join(", ")}]`;
+  if (v.t === "slice") return `[${v.v.map(formatValue).join(", ")}]`;
+  if (v.t === "na") return "NA";
   if (v.t === "record") return JSON.stringify(Object.fromEntries(Object.entries(v.v).map(([k, val]) => [k, formatValue(val)])));
   if (v.t === "result_ok") return `ok(${formatValue(v.v)})`;
   if (v.t === "result_err") return `err(${formatValue(v.v)})`;
