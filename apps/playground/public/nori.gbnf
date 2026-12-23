@@ -1,0 +1,58 @@
+root ::= module
+module ::= decl*
+decl ::= mod-decl | intent | cap-decl | schema-decl | table-decl | query-decl | connector-decl | fn-decl | sim-decl | compat-decl
+
+mod-decl ::= "mod" ident
+intent ::= "@intent" string
+cap-decl ::= "cap" ident ":" type
+schema-decl ::= "schema" ident "{" field* "}"
+table-decl ::= "table" ident "{" column* "}"
+field ::= ident ":" type
+column ::= ident ":" type flag*
+flag ::= "pk" | "tenant"
+
+query-decl ::= "query" ident "(" params? ")" "->" ident "{" query-body "}"
+query-body ::= select-body | insert-body
+select-body ::= "select" ident ("," ident)* "from" ident ("where" pred ("and" pred)*)?
+insert-body ::= "insert" "into" ident "(" ident ("," ident)* ")" "values" "(" value ("," value)* ")"
+pred ::= ident "=" value
+value ::= "$" ident | "ctx.tenant" | string | number | ident
+
+connector-decl ::= "connector" ident "{" "domain" ident ("allow_secrets" ("true" | "false"))? "}"
+
+fn-decl ::= fn-attr* "fn" ident "(" params? ")" "->" type contract* "{" instr* "}"
+fn-attr ::= intent | mode | policy | "@durable"
+mode ::= "@mode" "(" "mem" "=" mem "," "fx" "=" fx "," "conc" "=" conc ")"
+mem ::= "own" | "arena" | "raw"
+fx ::= "pure" | "io" | "net" | "db_read" | "db_write" | "alloc"
+conc ::= "async" | "simd"
+policy ::= "@policy" "(" "timeout" "=" number "," "retry" "=" number "," "circuit_breaker" "=" number ")"
+contract ::= ("@pre" | "@post") expr
+params ::= param ("," param)*
+param ::= "cap"? ident ":" type
+
+instr ::= assign | ret | br | label | side
+assign ::= ssa "=" opcode args
+ret ::= "ret" operand?
+br ::= "br_if" operand ident
+label ::= "label" ident
+side ::= sideop args
+opcode ::= "add.f64" | "sub.f64" | "mul.f64" | "div.f64" | "add.i64" | "sub.i64" | "mul.i64" | "lt.f64" | "gt.f64" | "eq.i64" | "fold.add.f64" | "call" | "try" | sideop | ai
+sideop ::= "log" | "net.post" | "db.query"
+ai ::= "ai.infer" "<" ident ">"
+args ::= operand*
+
+sim-decl ::= "sim" ident "{" sim-item* "}"
+sim-item ::= "@runs" "(" number ")" | "@seed" "(" number ")" | faults | "target" ident | "durable" ("true" | "false")
+faults ::= "@faults" "(" "timeout" "=" number "," "crash" "=" number "," "deadlock" "=" number ")"
+compat-decl ::= "@compat" "(" ident "->" ident ")"
+
+type ::= prim | "secret" "<" type ">" | "result" "<" type "," type ">" | "slice" "<" type ">" | "LlmCap" "<" number "," number ">" | "Table" "<" ident ">" | "Domain" | ident
+prim ::= "f64" | "i64" | "bool" | "str"
+operand ::= ssa | ident | number | string | "true" | "false" | "ctx.tenant"
+ssa ::= "%" [0-9]+
+expr ::= operand (">=" | "<=" | ">" | "<" | "==") operand
+
+ident ::= [A-Za-z_] [A-Za-z0-9_.]*
+number ::= "-"? [0-9]+ ("." [0-9]+)?
+string ::= "\"" ([^"\\] | "\\" .)* "\""

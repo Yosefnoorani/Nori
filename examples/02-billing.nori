@@ -1,0 +1,57 @@
+mod billing
+
+@intent "Charge a tenant-scoped customer once, even if the process crashes"
+
+schema ChargeRes {
+  id: str
+  amount: f64
+}
+
+schema ChargeRes_v1 {
+  id: str
+  amount: f64
+}
+
+schema ChargeRes_v2 {
+  id: str
+  amount: f64
+}
+
+@compat(ChargeRes_v1 -> ChargeRes_v2)
+
+table charges {
+  id: str pk
+  tenant: str tenant
+  customer: str
+  amount: f64
+}
+
+query get_charge(id: str) -> charges {
+  select id, tenant, customer, amount from charges where id = $id and tenant = ctx.tenant
+}
+
+query insert_charge(id: str, customer: str, amount: f64) -> charges {
+  insert into charges (id, tenant, customer, amount) values ($id, ctx.tenant, $customer, $amount)
+}
+
+@mode(mem=own, fx=db_write, conc=async)
+@policy(timeout=5000, retry=2, circuit_breaker=5)
+@durable
+@intent "Idempotent tenant charge"
+fn charge(cap charges: Table<charges>, id: str, customer: str, amount: f64) -> f64
+  @pre amount > 0.0
+  @post result >= 0.0
+{
+  %0 = db.query get_charge id
+  %1 = db.query insert_charge id customer amount
+  log customer
+  ret amount
+}
+
+sim charge_crash {
+  @runs(10000)
+  @seed(42)
+  @faults(timeout=0.05, crash=0.02, deadlock=0.03)
+  target charge
+  durable true
+}

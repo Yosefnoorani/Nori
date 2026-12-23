@@ -1,0 +1,21 @@
+mod tenant
+
+@intent "Read a charge only inside the caller tenant"
+
+table charges {
+  id: str pk
+  tenant: str tenant
+  customer: str
+  amount: f64
+}
+
+query get_charge(id: str) -> charges {
+  select id, tenant, customer, amount from charges where id = $id and tenant = ctx.tenant
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn load_charge(cap charges: Table<charges>, id: str) -> str
+{
+  %0 = db.query get_charge id
+  ret id
+}

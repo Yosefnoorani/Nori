@@ -1,0 +1,24 @@
+mod broken
+
+@intent "Demonstrate tenant isolation, capability, and N+1 diagnostics"
+
+table charges {
+  id: str pk
+  tenant: str tenant
+  customer: str
+  amount: f64
+}
+
+query leak_charge(id: str) -> charges {
+  select id, tenant, customer, amount from charges where id = $id
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn scan(id: str) -> str
+{
+  label loop
+  %0 = db.query leak_charge id
+  %1 = eq.i64 1 0
+  br_if %1 loop
+  ret id
+}

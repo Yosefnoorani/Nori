@@ -1,0 +1,32 @@
+mod numeric
+
+@intent "Compute a taxed total and a fold checksum with real Wasm"
+
+@mode(mem=own, fx=pure, conc=simd)
+fn taxed(price: f64, rate: f64) -> f64
+  @pre price >= 0.0
+  @post result >= 0.0
+{
+  %0 = mul.f64 price rate
+  %1 = add.f64 price %0
+  ret %1
+}
+
+@mode(mem=arena, fx=alloc, conc=simd)
+fn checksum(xs: slice<f64>) -> f64
+  @post result >= 0.0
+{
+  %0 = fold.add.f64 xs
+  ret %0
+}
+
+@mode(mem=own, fx=pure, conc=async)
+fn classify(n: f64) -> f64
+{
+  %0 = gt.f64 n 0.0
+  br_if %0 pos
+  %1 = mul.f64 n 0.0
+  ret %1
+  label pos
+  ret n
+}

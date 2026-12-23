@@ -1,0 +1,22 @@
+{
+  "measuredAt": "2026-12-23T22:48:52.893Z",
+  "compileMedianMs": 0.427,
+  "compileMinMs": 0.299,
+  "incrementalMedianMs": 0.001,
+  "incrementalMinMs": 0.001,
+  "wasmTaxedTotalMs": 4.356,
+  "wasmTaxedPerCallUs": 0.022,
+  "jsTaxedTotalMs": 1.681,
+  "jsTaxedPerCallUs": 0.008,
+  "jsAcc": 2400000,
+  "wasmAcc": 2400000,
+  "simRuns": 10000,
+  "simMs": 3.171,
+  "simDoubleCharges": 0,
+  "targets": {
+    "compileUnder20ms": true,
+    "incrementalUnder2ms": true,
+    "simUnder1s": true,
+    "durableZeroDoubleCharge": true
+  }
+}

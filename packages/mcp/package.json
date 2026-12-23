@@ -1,0 +1,17 @@
+{
+  "name": "@nori/mcp",
+  "version": "0.1.0",
+  "description": "Nori MCP server over stdio",
+  "type": "module",
+  "bin": {
+    "nori-mcp": "./dist/main.js"
+  },
+  "dependencies": {
+    "@nori/core": "0.1.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs"
+  }
+}

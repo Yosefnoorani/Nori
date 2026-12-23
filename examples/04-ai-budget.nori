@@ -1,0 +1,14 @@
+mod infer
+
+@intent "Call a model only when an LlmCap budget is present"
+
+schema Answer {
+  text: str
+}
+
+@mode(mem=own, fx=net, conc=async)
+fn ask(cap llm: LlmCap<0.02, 3000>, prompt: str) -> str
+{
+  %0 = ai.infer<Answer> llm prompt
+  ret prompt
+}

@@ -1,0 +1,252 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  parse,
+  checkSource,
+  compileSource,
+  createCache,
+  decodeNrb,
+  encodeNrb,
+  roundTripNrb,
+  runModule,
+  runSim,
+  humanView,
+  sha256Hex,
+  encodeUleb128,
+  decodeUleb128,
+  wasmMagicOk,
+  runWasmExport,
+  NRB_MAGIC,
+  applyFixes,
+  checkCompatModules,
+} from "../dist/index.js";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const ex = (name) => readFileSync(resolve(root, "examples", name), "utf8");
+
+test("sha256 empty and abc", () => {
+  assert.equal(sha256Hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  assert.equal(sha256Hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+});
+
+test("uleb128 round trip", () => {
+  for (const n of [0, 1, 127, 128, 255, 624485, 1000000]) {
+    const enc = encodeUleb128(n);
+    const dec = decodeUleb128(enc, 0);
+    assert.equal(dec.value, n);
+    assert.equal(dec.next, enc.length);
+  }
+});
+
+test("nrb magic is \\0nori", () => {
+  assert.deepEqual([...NRB_MAGIC], [0x00, 0x6e, 0x6f, 0x72, 0x69]);
+});
+
+test("examples parse and round-trip", () => {
+  for (const name of ["01-numeric.nori", "02-billing.nori", "03-tenant.nori", "04-ai-budget.nori", "05-break-secret.nori", "06-break-tenant.nori"]) {
+    const src = ex(name);
+    const parsed = parse(src);
+    assert.equal(parsed.diagnostics.length, 0, name + " " + JSON.stringify(parsed.diagnostics));
+    assert.ok(parsed.ast);
+    const rt = roundTripNrb(src);
+    assert.equal(rt.ok, true, name + " " + rt.error);
+    const enc = encodeNrb(parsed.ast);
+    const dec = decodeNrb(enc.bytes);
+    assert.equal(dec.name, parsed.ast.name);
+  }
+});
+
+test("good examples verify", () => {
+  for (const name of ["01-numeric.nori", "02-billing.nori", "03-tenant.nori", "04-ai-budget.nori"]) {
+    const result = checkSource(ex(name));
+    assert.equal(result.status, "ok", name + " " + JSON.stringify(result.diagnostics));
+  }
+});
+
+test("secret leak is E420", () => {
+  const result = checkSource(ex("05-break-secret.nori"));
+  assert.equal(result.status, "error");
+  assert.ok(result.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"));
+  const d = result.diagnostics.find((x) => x.code === "E420_SECRET_LEAK");
+  assert.equal(typeof d.fix_hint, "string");
+  assert.equal(typeof d.line, "number");
+  assert.ok("fn" in d && "instr" in d && "message" in d && "status" in d);
+});
+
+test("tenant, capability, and N+1 diagnostics", () => {
+  const result = checkSource(ex("06-break-tenant.nori"));
+  const codes = result.diagnostics.map((d) => d.code);
+  assert.ok(codes.includes("E430_TENANT_ISOLATION"));
+  assert.ok(codes.includes("E410_CAPABILITY_DENIED"));
+  assert.ok(codes.includes("E510_DB_N_PLUS_ONE"));
+});
+
+test("pure function cannot log", () => {
+  const src = `mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f(x: f64) -> f64 {
+  log x
+  ret x
+}
+`;
+  const result = checkSource(src);
+  assert.ok(result.diagnostics.some((d) => d.code === "E300_EFFECT"));
+});
+
+test("SSA reassignment and use-before-def", () => {
+  const re = checkSource(`mod t
+fn f(a: f64) -> f64 {
+  %0 = add.f64 a a
+  %0 = add.f64 a a
+  ret %0
+}
+`);
+  assert.ok(re.diagnostics.some((d) => d.code === "E210_SSA_REASSIGN"));
+  const ub = checkSource(`mod t
+fn f(a: f64) -> f64 {
+  %1 = add.f64 a %0
+  ret %1
+}
+`);
+  assert.ok(ub.diagnostics.some((d) => d.code === "E211_USE_BEFORE_DEF"));
+});
+
+test("unknown column and raw SQL", () => {
+  const col = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+}
+query q(id: str) -> charges {
+  select id, nope from charges where id = $id and tenant = ctx.tenant
+}
+`);
+  assert.ok(col.diagnostics.some((d) => d.code === "E501_UNKNOWN_COLUMN"));
+  const sql = checkSource(`mod t
+@mode(mem=own, fx=db_read, conc=async)
+fn f(cap charges: Table<charges>) -> str {
+  %0 = db.query "select * from charges"
+  ret "x"
+}
+`);
+  assert.ok(sql.diagnostics.some((d) => d.code === "E502_SQL_INJECTION"));
+});
+
+test("AI budget required", () => {
+  const result = checkSource(`mod t
+schema Answer { text: str }
+@mode(mem=own, fx=net, conc=async)
+fn ask(prompt: str) -> str {
+  %0 = ai.infer<Answer> prompt
+  ret prompt
+}
+`);
+  assert.ok(result.diagnostics.some((d) => d.code === "E710_AI_BUDGET_REQUIRED"));
+});
+
+test("compat breaking schema", () => {
+  const oldS = `mod t
+schema Charge { id: str  amount: f64 }
+`;
+  const newS = `mod t
+schema Charge { id: str }
+`;
+  const a = parse(oldS).ast;
+  const b = parse(newS).ast;
+  const diags = checkCompatModules(a, b);
+  assert.ok(diags.some((d) => d.code === "E610_BREAKING_SCHEMA"));
+});
+
+test("wasm magic and numeric execution", async () => {
+  const compiled = compileSource(ex("01-numeric.nori"));
+  assert.equal(compiled.ok, true);
+  assert.ok(compiled.wasm);
+  assert.equal(wasmMagicOk(compiled.wasm.bytes), true);
+  const taxed = await runWasmExport(compiled.wasm.bytes, "taxed", [10, 0.2]);
+  assert.equal(taxed, 12);
+  const sum = await runModule(compiled.ast, { fn: "checksum", args: [{ t: "slice_f64", v: [1, 2, 3, 4] }] });
+  assert.equal(sum.ok, true);
+  assert.equal(sum.value.v, 10);
+  assert.equal(sum.usedWasm, true);
+  const pos = await runModule(compiled.ast, { fn: "classify", args: [{ t: "f64", v: 5 }] });
+  assert.equal(pos.value.v, 5);
+  const neg = await runModule(compiled.ast, { fn: "classify", args: [{ t: "f64", v: -3 }] });
+  assert.equal(neg.value.v + 0, 0);
+});
+
+test("wasm pre guard traps", async () => {
+  const compiled = compileSource(ex("01-numeric.nori"));
+  await assert.rejects(() => runWasmExport(compiled.wasm.bytes, "taxed", [-1, 0.2]));
+});
+
+test("billing run and durable sim", async () => {
+  const src = ex("02-billing.nori");
+  const ast = parse(src).ast;
+  const run = await runModule(ast, {
+    fn: "charge",
+    args: [{ t: "str", v: "ch_1" }, { t: "str", v: "cust_9" }, { t: "f64", v: 42 }],
+  });
+  assert.equal(run.ok, true);
+  assert.equal(run.value.v, 42);
+  const sim = runSim(ast);
+  assert.equal(sim.runs, 10000);
+  assert.equal(sim.doubleCharges, 0);
+  assert.equal(sim.ok, true);
+  assert.ok(sim.elapsedMs < 1000);
+});
+
+test("human view includes audit", () => {
+  const view = humanView(parse(ex("02-billing.nori")).ast);
+  assert.match(view.pseudocode, /function charge/);
+  assert.match(view.auditText, /Security audit/);
+  assert.ok(view.audit.tables.includes("charges"));
+});
+
+test("incremental cache reuses unchanged functions", () => {
+  const cache = createCache();
+  const src = ex("01-numeric.nori");
+  const first = compileSource(src, cache);
+  assert.equal(first.rebuilt.length, 3);
+  const second = compileSource(src, cache);
+  assert.equal(second.reused.length, 3);
+  const changed = src.replace("add.f64 price %0", "add.f64 price price");
+  const third = compileSource(changed, cache);
+  assert.ok(third.rebuilt.includes("taxed"));
+  assert.ok(third.reused.includes("checksum"));
+});
+
+test("CRLF, secret return, net cap, and module compat", () => {
+  const crlf = checkSource("mod t\r\nfn f(a: f64) -> f64 {\r\n  %0 = add.f64 a a\r\n  ret %0\r\n}\r\n");
+  assert.equal(crlf.status, "ok");
+  const secretRet = checkSource(`mod t
+fn f(api_key: secret<str>) -> str {
+  ret api_key
+}
+`);
+  assert.ok(secretRet.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"));
+  const net = checkSource(`mod t
+connector stripe { domain payments }
+@mode(mem=own, fx=net, conc=async)
+fn pay(body: str) -> str {
+  %0 = net.post stripe "https://pay.example" body
+  ret %0
+}
+`);
+  assert.ok(net.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"));
+  const compat = checkSource(`mod t
+schema V1 { id: str  amount: f64 }
+schema V2 { id: str }
+@compat(V1 -> V2)
+`);
+  assert.ok(compat.diagnostics.some((d) => d.code === "E610_BREAKING_SCHEMA"));
+});
+
+test("applyFixes can add tenant predicate", () => {
+  const src = ex("06-break-tenant.nori");
+  const result = checkSource(src);
+  const fixed = applyFixes(src, result.diagnostics);
+  assert.match(fixed, /ctx.tenant/);
+});

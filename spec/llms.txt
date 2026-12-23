@@ -1,0 +1,21 @@
+# Nori v0.1
+
+> AI-native language: models write flat SSA, Nori verifies capabilities, secrets, tenants, and queries, then emits `.nrb` + Wasm.
+
+## Use
+- Source `.nori`, binary `.nrb` (`\0nori`)
+- CLI: `nori check|build|run|sim|view|bench|compat`
+- MCP: `nori-mcp` tools `nori_spec`, `nori_check`, `nori_build_and_run`, `nori_simulate`, `nori_human_view`
+
+## Rules models must obey
+- One assignment per `%N`; use after def
+- `fx=pure` cannot `log` / `net.post` / `db.query` / `ai.infer`
+- Table/domain access needs an explicit `cap` parameter
+- Never log, return, or exfiltrate `secret<T>`
+- Tenant tables require `tenant = ctx.tenant`
+- Queries are structured; never pass raw SQL
+- `ai.infer<Schema>` needs `LlmCap<max_cost, timeout>`
+- Diagnostics are JSON with `fix_hint`
+
+## Spec
+See `NORI-SPEC.md` and `nori.gbnf`.

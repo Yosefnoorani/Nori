@@ -1,0 +1,12 @@
+node_modules/
+dist/
+dist-test/
+*.tsbuildinfo
+.DS_Store
+apps/playground/dist/
+coverage/
+.vite/
+*.nrb
+*.wasm
+.env
+.env.*

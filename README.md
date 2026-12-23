@@ -1,0 +1,111 @@
+# Nori v0.1
+
+Nori is an AI-native programming language. Models write flat SSA; the same zero-dependency TypeScript core verifies, hashes, compiles, simulates, and explains the program in the CLI, the MCP server, and the browser playground.
+
+## What ships
+
+| Piece | Path |
+|---|---|
+| Compiler, `.nrb` codec, verifier, Wasm, sim, human view | `packages/core` (`@nori/core`) |
+| CLI `nori` | `packages/cli` |
+| MCP server `nori-mcp` | `packages/mcp` |
+| Browser playground | `apps/playground` |
+| Spec (&lt;1,500 tokens), GBNF, `llms.txt` | `spec/` |
+| Examples | `examples/*.nori` |
+
+## Quick start
+
+```bash
+npm install
+npm test
+npm run bench
+npm run playground
+```
+
+```bash
+node packages/cli/dist/main.js check examples/01-numeric.nori
+node packages/cli/dist/main.js check --json examples/05-break-secret.nori
+node packages/cli/dist/main.js build examples/01-numeric.nori -o /tmp/numeric.nrb
+node packages/cli/dist/main.js run examples/01-numeric.nori --fn taxed
+node packages/cli/dist/main.js sim examples/02-billing.nori
+node packages/cli/dist/main.js view examples/02-billing.nori
+```
+
+## Language pillars
+
+- Flat SSA with `@mode`, `@pre`/`@post`, `@policy`, `@durable`, `@compat`
+- Object capabilities (`cap`), `secret<T>` taint, tenant isolation
+- Structured queries (no raw SQL), N+1 detection, AI budget caps
+- `.nrb` binary: magic `\0nori`, LEB128, SHA-256 per function, lossless round-trip
+- Real Wasm (`00 61 73 6d`) executed in Node and the browser
+- Deterministic 10,000-run fault simulator
+- Human view + security audit
+- JSON diagnostics with `fix_hint` for LLM self-healing
+
+## Measured benchmarks
+
+Measured on this machine with `npm run bench` (Node 22):
+
+| Metric | Result | Target |
+|---|---|---|
+| Compile median (`01-numeric.nori`) | **0.427 ms** | &lt;20 ms |
+| Incremental hash-cache recompile | **0.001 ms** | &lt;2 ms |
+| Wasm `taxed` (200k calls, module already instantiated) | **0.022 µs/call** | report |
+| JS baseline `taxed` | **0.008 µs/call** | report |
+| 10,000-run durable fault sim | **3.171 ms**, **0** double-charges | &lt;1 s, 0 doubles |
+
+Wasm is real and correct (`taxed(10, 0.2) = 12`). For this tiny kernel the JS baseline is faster because each Wasm call still crosses the JS/Wasm boundary; the point of the emitter is a verified binary artifact, not beating a two-add JS function.
+
+## Drop-in integration
+
+### Node / CLI
+
+```ts
+import { checkSource, compileSource, runModule, parse } from "@nori/core";
+
+const source = await fs.readFile("app.nori", "utf8");
+const check = checkSource(source);
+if (check.status !== "ok") console.log(check.diagnostics);
+
+const compiled = compileSource(source);
+const ast = parse(source).ast!;
+const result = await runModule(ast, { fn: "taxed" });
+```
+
+### MCP
+
+```json
+{
+  "mcpServers": {
+    "nori": {
+      "command": "node",
+      "args": ["packages/mcp/dist/main.js"]
+    }
+  }
+}
+```
+
+Tools: `nori_spec`, `nori_check`, `nori_build_and_run`, `nori_simulate`, `nori_human_view`.
+
+### Browser
+
+`@nori/core` has no Node imports. The playground imports it directly, encodes `.nrb`, emits `.wasm`, and runs `WebAssembly.instantiate` in the page.
+
+### LLM adoption
+
+1. Put `spec/llms.txt` and `spec/NORI-SPEC.md` in the model context.
+2. Optionally constrain decoding with `spec/nori.gbnf`.
+3. Call `nori_check`. If `status=error`, feed `diagnostics[].fix_hint` back to the model.
+4. On success, `nori_build_and_run` or `nori_simulate`.
+
+## Playground
+
+```bash
+npm run playground
+```
+
+Open http://127.0.0.1:4173. Six presets include two “Break It” demos. Tabs: Verifier, `.nrb`, Wasm, Human view, Simulator. `/llms.txt` and `/NORI-SPEC.md` are served from the playground public folder.
+
+## Tests
+
+`npm test` runs core unit/integration tests (binary round-trip, verifier codes, real Wasm execution, durable sim), CLI tests, and an MCP stdio session.
