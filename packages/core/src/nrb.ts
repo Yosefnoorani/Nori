@@ -21,7 +21,7 @@ export interface NrbModule {
 const TYPE_TAG = { prim: 1, secret: 2, result: 3, slice: 4, named: 5, llmcap: 6, tablecap: 7, domain: 8 } as const;
 const DECL_TAG = { mod: 1, intent: 2, cap: 3, schema: 4, table: 5, query: 6, connector: 7, fn: 8, sim: 9, compat: 10, frame: 11, route: 12 } as const;
 const OPND_TAG = { ssa: 1, name: 2, f64: 3, i64: 4, bool: 5, str: 6, ctx_tenant: 7 } as const;
-const INSTR_TAG = { assign: 1, ret: 2, br_if: 3, label: 4, side: 5 } as const;
+const INSTR_TAG = { assign: 1, ret: 2, br_if: 3, label: 4, side: 5, br: 6 } as const;
 
 function writeType(w: ByteWriter, t: TypeNode): void {
   w.u8(TYPE_TAG[t.kind]);
@@ -130,6 +130,9 @@ function writeInstr(w: ByteWriter, ins: Instr): void {
       writeOperand(w, ins.cond);
       w.str(ins.target);
       break;
+    case "br":
+      w.str(ins.target);
+      break;
     case "label":
       w.str(ins.name);
       break;
@@ -165,6 +168,8 @@ function readInstr(r: ByteReader): Instr {
       return { kind: "br_if", cond: readOperand(r), target: r.str(), line };
     case 4:
       return { kind: "label", name: r.str(), line };
+    case 6:
+      return { kind: "br", target: r.str(), line };
     case 5: {
       const op = r.str() as Extract<Instr, { kind: "side" }>["op"];
       const schema = r.str();

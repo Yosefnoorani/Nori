@@ -37,7 +37,7 @@ param ::= "cap"? ident ":" type
 instr ::= assign | ret | br | label | side
 assign ::= ssa "=" opcode args
 ret ::= "ret" operand?
-br ::= "br_if" operand ident
+br ::= "br_if" operand ident | "br" ident
 label ::= "label" ident
 side ::= sideop args
 opcode ::= "add.f64" | "sub.f64" | "mul.f64" | "div.f64" | "add.i64" | "sub.i64" | "mul.i64" | "lt.f64" | "gt.f64" | "eq.i64" | "fold.add.f64" | "call" | "try" | "phi" | stdlib | sideop | ai

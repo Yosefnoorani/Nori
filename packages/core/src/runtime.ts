@@ -214,6 +214,12 @@ function interpretFn(
       } else pc++;
       continue;
     }
+    if (ins.kind === "br") {
+      const t = labels.get(ins.target);
+      if (t === undefined) throw new Error(`missing label ${ins.target}`);
+      pc = t;
+      continue;
+    }
     if (ins.kind === "ret") {
       const value = ins.value ? resolve(ins.value, env, ssa, host) : { t: "null" as const };
       for (const c of fn.contracts) {

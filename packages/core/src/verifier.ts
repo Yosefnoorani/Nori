@@ -69,13 +69,39 @@ function grantedDomains(fn: FnNode): Set<string> {
   const out = new Set<string>();
   for (const p of fn.params) {
     if (p.cap && p.type.kind === "domain") out.add(p.name);
-    if (p.cap && p.type.kind === "domain") out.add("*");
-  }
-  // Domain caps are identified by the cap parameter name matching the domain or connector domain.
-  for (const p of fn.params) {
-    if (p.cap && p.type.kind === "domain") out.add(p.name);
   }
   return out;
+}
+
+const FX_CALLEES: Record<string, Set<string>> = {
+  pure: new Set(["pure"]),
+  io: new Set(["pure", "io"]),
+  alloc: new Set(["pure", "io", "alloc"]),
+  net: new Set(["pure", "io", "net"]),
+  db_read: new Set(["pure", "io", "alloc", "db_read"]),
+  db_write: new Set(["pure", "io", "alloc", "db_read", "db_write"]),
+};
+
+function fxAllowsCallee(callerFx: string, calleeFx: string): boolean {
+  return (FX_CALLEES[callerFx] ?? new Set()).has(calleeFx);
+}
+
+function capMatches(arg: TypeNode, param: TypeNode): boolean {
+  if (param.kind === "domain") return arg.kind === "domain";
+  if (param.kind === "tablecap") return arg.kind === "tablecap" && arg.table === param.table;
+  if (param.kind === "llmcap") {
+    return arg.kind === "llmcap" && arg.maxCost > 0 && arg.timeoutMs > 0
+      && arg.maxCost <= param.maxCost && arg.timeoutMs <= param.timeoutMs;
+  }
+  return typesEqual(arg, param);
+}
+
+function typesCompatible(actual: TypeNode, expected: TypeNode): boolean {
+  const a = unwrapSecret(actual);
+  const e = unwrapSecret(expected);
+  if (typesEqual(a, e)) return true;
+  if (a.kind === "named" && e.kind === "named" && a.name === e.name) return true;
+  return false;
 }
 
 function hasLlmCap(fn: FnNode): boolean {
@@ -93,7 +119,7 @@ function loopRanges(fn: FnNode): Array<{ start: number; end: number }> {
   });
   const ranges: Array<{ start: number; end: number }> = [];
   fn.body.forEach((ins, i) => {
-    if (ins.kind === "br_if") {
+    if (ins.kind === "br_if" || ins.kind === "br") {
       const t = labels.get(ins.target);
       if (t !== undefined && t <= i) ranges.push({ start: t, end: i });
     }
@@ -267,6 +293,14 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
       } else {
         const callee = sym.fns.get(calleeName)!;
         const callArgs = args.slice(1);
+        if (!fxAllowsCallee(fn.mode.fx, callee.mode.fx)) {
+          out.push(diag({
+            fn: fn.name, instr: dest, code: "E300_EFFECT",
+            message: `fx=${fn.mode.fx} cannot call ${calleeName} with fx=${callee.mode.fx}`,
+            fix_hint: `Raise ${fn.name} to an fx mode that subsumes ${callee.mode.fx}, or call a callee whose effects ${fn.mode.fx} already permits.`,
+            line,
+          }));
+        }
         if (callArgs.length !== callee.params.length) {
           out.push(diag({
             fn: fn.name, instr: dest, code: "E200_ARITY",
@@ -274,6 +308,40 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
             fix_hint: `Pass ${callee.params.length} arguments.`,
             line,
           }));
+        }
+        const n = Math.min(callArgs.length, callee.params.length);
+        for (let i = 0; i < n; i++) {
+          const param = callee.params[i]!;
+          const argOp = callArgs[i]!;
+          const arg = resolveOperand(argOp, env, ssa, fn, dest, out);
+          if (!arg) continue;
+          if (param.cap) {
+            if (!capMatches(unwrapSecret(arg.type), param.type)) {
+              out.push(diag({
+                fn: fn.name, instr: dest, code: "E410_CAPABILITY_DENIED",
+                message: `call to ${calleeName} requires capability ${typeToString(param.type)} for '${param.name}'`,
+                fix_hint: `Pass a matching cap argument for '${param.name}'.`,
+                line,
+              }));
+            }
+            continue;
+          }
+          if ((arg.secret || isSecretType(arg.type)) && !isSecretType(param.type)) {
+            out.push(diag({
+              fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
+              message: `secret value passed to non-secret parameter '${param.name}' of ${calleeName}`,
+              fix_hint: `Change '${param.name}' to secret<${typeToString(unwrapSecret(param.type))}> or pass a non-secret handle.`,
+              line,
+            }));
+          }
+          if (!typesCompatible(arg.type, param.type)) {
+            out.push(diag({
+              fn: fn.name, instr: dest, code: "E200_TYPE",
+              message: `argument ${i + 1} of ${calleeName} expects ${typeToString(param.type)}, got ${typeToString(arg.type)}`,
+              fix_hint: `Pass a value of type ${typeToString(param.type)}.`,
+              line,
+            }));
+          }
         }
       }
     } else if (op === "try") {
@@ -361,7 +429,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         if ((q.op === "insert" || q.op === "upsert") && fn.mode.fx !== "db_write") {
           out.push(diag({
             fn: fn.name, instr: dest, code: "E300_EFFECT",
-            message: `insert query '${q.name}' requires fx=db_write`,
+            message: `${q.op} query '${q.name}' requires fx=db_write`,
             fix_hint: "Set @mode(..., fx=db_write, ...).",
             line,
           }));
@@ -457,12 +525,20 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         type = op === "stats.linreg" ? prim("str", line) : { kind: "slice", inner: prim("f64", line), line };
       } else if (op.startsWith("stats.") || op === "min.f64" || op === "max.f64" || op === "abs.f64" || op === "clamp.f64" || op === "lerp.f64" || op === "vec.dot" || op === "vec.cosine" || op === "frame.summarize" || op === "slice.reduce") {
         type = prim("f64", line);
+      } else if (op === "frame.filter" || op === "frame.mutate") {
+        type = { kind: "named", name: "frame", line };
       } else if (op.startsWith("slice.") || op === "db.query_batch" || op.startsWith("frame.") || op === "rag.retrieve" || op === "async.fanout") {
         type = { kind: "slice", inner: prim("f64", line), line };
         if (op === "rag.retrieve") type = { kind: "slice", inner: prim("str", line), line };
         if (op === "slice.map" && vals[0]) type = vals[0].type;
       } else if (op === "result.ok" || op === "result.err") {
-        type = { kind: "result", ok: vals[0]?.type ?? prim("str", line), err: prim("str", line), line };
+        if (fn.ret.kind === "result") {
+          type = fn.ret;
+        } else if (op === "result.ok") {
+          type = { kind: "result", ok: vals[0]?.type ?? prim("str", line), err: prim("str", line), line };
+        } else {
+          type = { kind: "result", ok: prim("f64", line), err: vals[0]?.type ?? prim("str", line), line };
+        }
       } else if (op === "async.spawn" || op === "policy.retry") {
         const calleeName = args[0]?.kind === "name" ? args[0].name : "";
         type = sym.fns.get(calleeName)?.ret ?? prim("str", line);
@@ -498,24 +574,27 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
             fix_hint: `Change the return type to ${typeToString({ kind: "secret", inner: unwrapSecret(v.type), line: ins.line })} or return a non-secret handle.`,
             line: ins.line,
           }));
-        }
-        if (v && !isSecretType(fn.ret) && !typesEqual(unwrapSecret(v.type), unwrapSecret(fn.ret)) && fn.ret.kind !== "named" && unwrapSecret(v.type).kind !== "named") {
-          // named/schema returns are structurally checked loosely
-          if (fn.ret.kind === "prim" || v.type.kind === "prim") {
-            if (!typesEqual(unwrapSecret(v.type), fn.ret) && !(fn.ret.kind === "result")) {
-              out.push(diag({
-                fn: fn.name, instr: null, code: "E200_TYPE",
-                message: `return type ${typeToString(v.type)} does not match ${typeToString(fn.ret)}`,
-                fix_hint: `Return a value of type ${typeToString(fn.ret)}.`,
-                line: ins.line,
-              }));
-            }
-          }
+        } else if (v && !typesCompatible(v.type, fn.ret)) {
+          out.push(diag({
+            fn: fn.name, instr: null, code: "E200_TYPE",
+            message: `return type ${typeToString(v.type)} does not match ${typeToString(fn.ret)}`,
+            fix_hint: `Return a value of type ${typeToString(fn.ret)}.`,
+            line: ins.line,
+          }));
         }
       }
     } else if (ins.kind === "br_if") {
       const v = resolveOperand(ins.cond, env, ssa, fn, null, out);
       expectPrim(v, "bool", fn, idx, ins.line, out);
+      if (!labels.has(ins.target)) {
+        out.push(diag({
+          fn: fn.name, instr: null, code: "E200_UNKNOWN_LABEL",
+          message: `unknown label '${ins.target}'`,
+          fix_hint: `Add 'label ${ins.target}' in the function body.`,
+          line: ins.line,
+        }));
+      }
+    } else if (ins.kind === "br") {
       if (!labels.has(ins.target)) {
         out.push(diag({
           fn: fn.name, instr: null, code: "E200_UNKNOWN_LABEL",

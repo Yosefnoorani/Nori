@@ -289,6 +289,191 @@ test("HMAC-SHA256 webhook sign and verify", async () => {
   assert.equal(verified.value.v, true);
 });
 
+test("call effect subsumption is E300", () => {
+  const bad = checkSource(`mod t
+connector stripe { domain payments }
+@mode(mem=own, fx=net, conc=async)
+fn post(cap payments: Domain, body: str) -> str {
+  %0 = net.post stripe "https://pay.example" body
+  ret %0
+}
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(cap payments: Domain, body: str) -> str {
+  %0 = call post payments body
+  ret %0
+}
+`);
+  assert.equal(bad.status, "error");
+  assert.ok(bad.diagnostics.some((d) => d.code === "E300_EFFECT"));
+  const good = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn add1(x: f64) -> f64 {
+  %0 = add.f64 x 1.0
+  ret %0
+}
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(x: f64) -> f64 {
+  %0 = call add1 x
+  ret %0
+}
+`);
+  assert.equal(good.status, "ok", JSON.stringify(good.diagnostics));
+});
+
+test("call checks argument types, secrets, and caps", () => {
+  const typed = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn takes_f64(x: f64) -> f64 { ret x }
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(s: str) -> f64 {
+  %0 = call takes_f64 s
+  ret %0
+}
+`);
+  assert.ok(typed.diagnostics.some((d) => d.code === "E200_TYPE"));
+  const leak = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn takes_str(x: str) -> str { ret x }
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(api_key: secret<str>) -> str {
+  %0 = call takes_str api_key
+  ret %0
+}
+`);
+  assert.ok(leak.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"));
+  const cap = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+}
+@mode(mem=own, fx=db_read, conc=async)
+fn load(cap charges: Table<charges>, id: str) -> str { ret id }
+@mode(mem=own, fx=db_read, conc=async)
+fn wrap(id: str) -> str {
+  %0 = call load id id
+  ret %0
+}
+`);
+  assert.ok(cap.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"));
+  const good = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn takes_f64(x: f64) -> f64 { ret x }
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(x: f64) -> f64 {
+  %0 = call takes_f64 x
+  ret %0
+}
+`);
+  assert.equal(good.status, "ok", JSON.stringify(good.diagnostics));
+});
+
+test("unconditional br back-edge flags N+1", () => {
+  const bad = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+}
+query get_charge(id: str) -> charges {
+  select id, tenant from charges where id = $id and tenant = ctx.tenant
+}
+@mode(mem=own, fx=db_read, conc=async)
+fn scan(cap charges: Table<charges>, id: str) -> str {
+  label loop
+  %0 = db.query get_charge id
+  br loop
+}
+`);
+  assert.ok(bad.diagnostics.some((d) => d.code === "E510_DB_N_PLUS_ONE"));
+  const good = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+}
+query get_charge(id: str) -> charges {
+  select id, tenant from charges where id = $id and tenant = ctx.tenant
+}
+@mode(mem=own, fx=db_read, conc=async)
+fn load(cap charges: Table<charges>, id: str) -> str {
+  %0 = db.query get_charge id
+  ret id
+}
+`);
+  assert.equal(good.status, "ok", JSON.stringify(good.diagnostics));
+});
+
+test("upsert requires fx=db_write", () => {
+  const bad = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+  amount: f64
+}
+query save(id: str, amount: f64) -> charges {
+  upsert into charges (id, tenant, amount) values ($id, ctx.tenant, $amount)
+}
+@mode(mem=own, fx=db_read, conc=async)
+fn write(cap charges: Table<charges>, id: str, amount: f64) -> charges {
+  %0 = db.query save id amount
+  ret %0
+}
+`);
+  assert.ok(bad.diagnostics.some((d) => d.code === "E300_EFFECT"));
+  const good = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+  amount: f64
+}
+query save(id: str, amount: f64) -> charges {
+  upsert into charges (id, tenant, amount) values ($id, ctx.tenant, $amount)
+}
+@mode(mem=own, fx=db_write, conc=async)
+fn write(cap charges: Table<charges>, id: str, amount: f64) -> charges {
+  %0 = db.query save id amount
+  ret %0
+}
+`);
+  assert.equal(good.status, "ok", JSON.stringify(good.diagnostics));
+});
+
+test("return type mismatch is E200", () => {
+  const bad = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f() -> f64 {
+  ret "nope"
+}
+`);
+  assert.ok(bad.diagnostics.some((d) => d.code === "E200_TYPE"));
+  const good = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f(x: f64) -> f64 {
+  ret x
+}
+`);
+  assert.equal(good.status, "ok", JSON.stringify(good.diagnostics));
+});
+
+test("domain caps match by name without a wildcard", () => {
+  const bad = checkSource(`mod t
+connector stripe { domain payments }
+@mode(mem=own, fx=net, conc=async)
+fn pay(cap net: Domain, body: str) -> str {
+  %0 = net.post stripe "https://pay.example" body
+  ret %0
+}
+`);
+  assert.ok(bad.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"));
+  const good = checkSource(`mod t
+connector stripe { domain payments }
+@mode(mem=own, fx=net, conc=async)
+fn pay(cap payments: Domain, body: str) -> str {
+  %0 = net.post stripe "https://pay.example" body
+  ret %0
+}
+`);
+  assert.equal(good.status, "ok", JSON.stringify(good.diagnostics));
+});
+
 test("frame stats and durable 10k sim", async () => {
   const ds = readFileSync(resolve(root, "examples/rosetta/07_data_science_r.nori"), "utf8");
   const mean = await runModule(parse(ds).ast, {

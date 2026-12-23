@@ -58,7 +58,7 @@ function isWasmFn(fn: FnNode): WasmExport | null {
   ]);
   for (const ins of fn.body) {
     if (ins.kind === "assign" && !numericOps.has(ins.op)) return null;
-    if (ins.kind === "side") return null;
+    if (ins.kind === "side" || ins.kind === "br") return null;
   }
   const hasFold = fn.body.some((i) => i.kind === "assign" && i.op === "fold.add.f64");
   const valueParams = fn.params.filter((p) => !p.cap);

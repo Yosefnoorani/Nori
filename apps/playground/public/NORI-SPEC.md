@@ -35,7 +35,7 @@ sim s { @runs(N) @seed(N) @faults(timeout=p, crash=p, deadlock=p) target f  dura
 `f64` `i64` `bool` `str` `secret<T>` `result<T,E>` `slice<T>` `frame` `Table<T>` `DbRead<T, tenant=ctx.tenant>` schema names.
 
 ## SSA
-`%N = op args` once. Use after def. `ret`, `br_if %c label`, `label name`.
+`%N = op args` once. Use after def. `ret`, `br_if %c label`, `br label`, `label name`.
 
 Ops: `add.f64 sub.f64 mul.f64 div.f64 add.i64 sub.i64 mul.i64 lt.f64 gt.f64 eq.i64 fold.add.f64 call try log net.post db.query ai.infer<S>`.
 Also: `phi`, `clamp.f64`, `slice.map/filter/reduce`, `str.split`, `json.parse`, `result.ok`, `async.fanout`, `db.query_batch`, `stats.mean`, `frame.filter`, `hmac.sha256`, `rag.retrieve`. Loops use `phi` because SSA names are assigned once.

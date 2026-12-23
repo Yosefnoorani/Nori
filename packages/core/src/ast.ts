@@ -60,6 +60,12 @@ export interface BrIfInstr {
   line: number;
 }
 
+export interface BrInstr {
+  kind: "br";
+  target: string;
+  line: number;
+}
+
 export interface LabelInstr {
   kind: "label";
   name: string;
@@ -74,7 +80,7 @@ export interface SideInstr {
   line: number;
 }
 
-export type Instr = AssignInstr | RetInstr | BrIfInstr | LabelInstr | SideInstr;
+export type Instr = AssignInstr | RetInstr | BrIfInstr | BrInstr | LabelInstr | SideInstr;
 
 export interface ModeAttr {
   mem: MemMode;

@@ -41,6 +41,7 @@ function instrLine(ins: Instr): string {
   }
   if (ins.kind === "ret") return `  return ${ins.value ? opnd(ins.value) : "undefined"};`;
   if (ins.kind === "br_if") return `  if (${opnd(ins.cond)}) goto ${ins.target};`;
+  if (ins.kind === "br") return `  goto ${ins.target};`;
   return `  ${ins.name}:`;
 }
 

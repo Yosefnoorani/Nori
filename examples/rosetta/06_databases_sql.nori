@@ -62,28 +62,28 @@ fn filter_customer(cap charges: Table<charges>, customer: str) -> charges
 }
 
 @mode(mem=own, fx=db_read, conc=async)
-fn joined_charges(cap charges: Table<charges>) -> slice<f64>
+fn joined_charges(cap charges: Table<charges>) -> charges
 {
   %0 = db.query join_customer
   ret %0
 }
 
 @mode(mem=own, fx=db_read, conc=async)
-fn grouped_charges(cap charges: Table<charges>) -> slice<f64>
+fn grouped_charges(cap charges: Table<charges>) -> charges
 {
   %0 = db.query group_customer
   ret %0
 }
 
 @mode(mem=own, fx=db_read, conc=async)
-fn ordered_charges(cap charges: Table<charges>) -> slice<f64>
+fn ordered_charges(cap charges: Table<charges>) -> charges
 {
   %0 = db.query order_amount
   ret %0
 }
 
 @mode(mem=own, fx=db_read, conc=async)
-fn paginated_charges(cap charges: Table<charges>) -> slice<f64>
+fn paginated_charges(cap charges: Table<charges>) -> charges
 {
   %0 = db.query page_charges
   ret %0

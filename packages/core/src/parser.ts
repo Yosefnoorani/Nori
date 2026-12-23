@@ -1,5 +1,5 @@
 import type {
-  AssignInstr, BrIfInstr, CapNode, CompatNode, ConcMode, ConnectorNode, Contract,
+  AssignInstr, BrIfInstr, BrInstr, CapNode, CompatNode, ConcMode, ConnectorNode, Contract,
   FieldNode, FnNode, FxMode, Instr, LabelInstr, MemMode, ModeAttr, ModuleAst,
   Operand, Opcode, ParamNode, PolicyAttr, QueryNode, QueryPred, RetInstr, SchemaNode,
   SideInstr, SimNode, TableNode, TopLevel, TypeNode,
@@ -550,6 +550,11 @@ class Parser {
       const target = this.eat("ident").value;
       return { kind: "br_if", cond, target, line } satisfies BrIfInstr;
     }
+    if (this.at("ident", "br")) {
+      const line = this.eat("ident").line;
+      const target = this.eat("ident").value;
+      return { kind: "br", target, line } satisfies BrInstr;
+    }
     if (this.at("ident") && SIDE.has(this.peek().value) && this.peek(1).kind !== "eq") {
       // bare side effect without assignment: log %0
       const opTok = this.eat("ident");
@@ -593,14 +598,14 @@ class Parser {
     const t = this.peek();
     if (t.kind === "rbrace") return true;
     if (t.kind === "ssa" && this.peek(1).kind === "eq") return true;
-    if (t.kind === "ident" && ["ret", "br_if", "label", "log", "net.post", "db.query", "ai.infer"].includes(t.value)) return true;
+    if (t.kind === "ident" && ["ret", "br_if", "br", "label", "log", "net.post", "db.query", "ai.infer"].includes(t.value)) return true;
     return false;
   }
 
   private canStartOperand(): boolean {
     const t = this.peek();
     if (t.kind === "ssa" || t.kind === "string" || t.kind === "number") return true;
-    if (t.kind === "ident" && !["ret", "br_if", "label", "log", "net.post", "db.query", "ai.infer"].includes(t.value)) return true;
+    if (t.kind === "ident" && !["ret", "br_if", "br", "label", "log", "net.post", "db.query", "ai.infer"].includes(t.value)) return true;
     return false;
   }
 
