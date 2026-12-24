@@ -8,6 +8,9 @@ import {
   compileSource,
   createCache,
   decodeNrb,
+  explainDiagnostic,
+  formatExplanation,
+  listDiagnosticCodes,
   formatDiagnosticPretty,
   formatSource,
   formatValue,
@@ -20,6 +23,7 @@ import {
   type Diagnostic,
 } from "@nori/core";
 import { SqliteRuntimeHost, startServer } from "./host.js";
+import { startLspServer } from "./lsp.js";
 
 function usage(): never {
   console.error(`nori <command> [args]
@@ -54,6 +58,8 @@ Commands:
   compat <old.nori> <new.nori>
   decode <file.nrb>
   hex <file.nori>
+  explain <CODE|--list> [--json]
+  lsp
 `);
   process.exit(2);
 }
@@ -351,6 +357,29 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
 
+  if (cmd === "explain") {
+    const json = argv.includes("--json");
+    if (argv.includes("--list")) {
+      const codes = listDiagnosticCodes();
+      console.log(json ? JSON.stringify({ codes }, null, 2) : codes.join("\n"));
+      return;
+    }
+    const code = argv.find((a, i) => i > 0 && !a.startsWith("-"));
+    if (!code) usage();
+    const info = explainDiagnostic(code);
+    if (!info) {
+      console.error("Unknown diagnostic code: " + code + ". Run 'nori explain --list' to see valid codes.");
+      process.exit(1);
+    }
+    console.log(json ? JSON.stringify(info, null, 2) : formatExplanation(info));
+    return;
+  }
+
+  if (cmd === "lsp") {
+    startLspServer(process.stdin, process.stdout);
+    await new Promise<void>((resolveDone) => { process.stdin.on("end", () => resolveDone()); });
+    return;
+  }
   usage();
 }
 
