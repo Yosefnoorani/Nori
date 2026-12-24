@@ -141,7 +141,7 @@ function requireSource(args: Record<string, unknown>): string | { ok: false; err
 
 async function runSource(source: string, fn?: string): Promise<unknown> {
   const compiled = compileSource(source);
-  if (!compiled.ast) return { check: compiled.check, run: null };
+  if (!compiled.ast || compiled.check.status !== "ok") return { check: compiled.check, run: null };
   const run = await runModule(compiled.ast, fn ? { fn } : {});
   return {
     check: compiled.check,

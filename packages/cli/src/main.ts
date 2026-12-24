@@ -182,7 +182,13 @@ async function main(argv: string[]): Promise<void> {
     const tenant = tenantFlag >= 0 ? argv[tenantFlag + 1] : undefined;
     const idemFlag = argv.indexOf("--idempotency-key");
     const idempotencyKey = idemFlag >= 0 ? argv[idemFlag + 1] : undefined;
-    const parsed = parse(read(file));
+    const source = read(file);
+    const checked = checkSource(source);
+    if (checked.status !== "ok") {
+      console.error(JSON.stringify(checked, null, 2));
+      process.exit(1);
+    }
+    const parsed = parse(source);
     if (!parsed.ast) {
       console.error(JSON.stringify(parsed.diagnostics, null, 2));
       process.exit(1);

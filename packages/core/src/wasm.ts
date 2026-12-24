@@ -122,23 +122,29 @@ function analyzeWasm(mod: ModuleAst): { eligible: Map<string, WasmExport>; skipp
   const shapes = new Map<string, WasmExport | string>();
   for (const fn of fns) shapes.set(fn.name, wasmShape(fn));
 
-  const eligible = new Map<string, WasmExport>();
+  // Candidates are every function whose shape is Wasm-legal, including recursive
+  // and mutually recursive callees. Eligibility is then a call-graph fixed point
+  // over that candidate set so fib/mutual recursion can compile and be fuel-sandboxed.
+  const candidates = new Map<string, WasmExport>();
   for (const fn of fns) {
     const shape = shapes.get(fn.name)!;
-    if (typeof shape !== "string" && !fn.body.some((ins) => ins.kind === "assign" && ins.op === "call")) {
-      eligible.set(fn.name, shape);
-    }
+    if (typeof shape !== "string") candidates.set(fn.name, shape);
+  }
+
+  const eligible = new Map<string, WasmExport>();
+  for (const fn of fns) {
+    const shape = candidates.get(fn.name);
+    if (!shape) continue;
+    if (callSkipReason(fn, candidates, known) === null) eligible.set(fn.name, shape);
   }
 
   let changed = true;
   while (changed) {
     changed = false;
     for (const fn of fns) {
-      if (eligible.has(fn.name)) continue;
-      const shape = shapes.get(fn.name)!;
-      if (typeof shape === "string") continue;
-      if (callSkipReason(fn, eligible, known) === null) {
-        eligible.set(fn.name, shape);
+      if (!eligible.has(fn.name)) continue;
+      if (callSkipReason(fn, eligible, known) !== null) {
+        eligible.delete(fn.name);
         changed = true;
       }
     }
@@ -388,6 +394,34 @@ function emitDepthLeave(code: Code): void {
   code.globalSet(0);
 }
 
+function emitChargeFuel(code: Code): void {
+  code.globalGet(1);
+  code.u8(0x45);
+  code.ifVoid();
+  code.unreachable();
+  code.end();
+  code.globalGet(1);
+  code.i32Const(1);
+  code.u8(0x6b);
+  code.globalSet(1);
+}
+
+function wasmGlobalsSection(): Uint8Array {
+  const w = new ByteWriter();
+  w.uleb(2);
+  w.u8(0x7f);
+  w.u8(0x01);
+  w.u8(0x41);
+  w.u8(0x00);
+  w.u8(0x0b);
+  w.u8(0x7f);
+  w.u8(0x01);
+  w.u8(0x41);
+  w.bytes(encodeSleb128(WASM_FUEL));
+  w.u8(0x0b);
+  return section(6, w.finish());
+}
+
 function inferAssignType(
   ins: Extract<Instr, { kind: "assign" }>,
   fn: FnNode,
@@ -552,6 +586,7 @@ function compileFn(fn: FnNode, exp: WasmExport, ctx: CompileCtx): Uint8Array {
       const idx = ctx.funcIndex.get(callee);
       if (idx === undefined) throw new Error(`wasm: missing callee ${callee}`);
       for (const arg of ins.args.slice(1)) emitOperand(code, arg, fn, locals, exp);
+      emitChargeFuel(code);
       code.call(idx);
       code.localSet(locals.ssaIndex.get(ins.dest)!);
       return;
@@ -831,16 +866,7 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
       w.uleb(1);
       return w.finish();
     })());
-    const globSec = section(6, (() => {
-      const w = new ByteWriter();
-      w.uleb(1);
-      w.u8(0x7f);
-      w.u8(0x01);
-      w.u8(0x41);
-      w.u8(0x00);
-      w.u8(0x0b);
-      return w.finish();
-    })());
+    const globSec = wasmGlobalsSection();
     const exportItems: Uint8Array[] = [];
     compiled.forEach((c, i) => {
       const w = new ByteWriter();
@@ -856,6 +882,20 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
       w.uleb(0);
       exportItems.push(w.finish());
     }
+    {
+      const w = new ByteWriter();
+      w.bytes(nameBytes("__nori_depth"));
+      w.u8(0x03);
+      w.uleb(0);
+      exportItems.push(w.finish());
+    }
+    {
+      const w = new ByteWriter();
+      w.bytes(nameBytes("__nori_fuel"));
+      w.u8(0x03);
+      w.uleb(1);
+      exportItems.push(w.finish());
+    }
     const expSec = section(7, vec(exportItems));
     const prefixWriter = new ByteWriter();
     prefixWriter.bytes(WASM_MAGIC);
@@ -869,12 +909,20 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
       const emptyType = section(1, vec([]));
       prefixWriter.bytes(emptyType);
       prefixWriter.bytes(memSec);
-      prefixWriter.bytes(globSec);
-      const w = new ByteWriter();
-      w.bytes(nameBytes("memory"));
-      w.u8(0x02);
-      w.uleb(0);
-      prefixWriter.bytes(section(7, vec([w.finish()])));
+      prefixWriter.bytes(wasmGlobalsSection());
+      const memExp = new ByteWriter();
+      memExp.bytes(nameBytes("memory"));
+      memExp.u8(0x02);
+      memExp.uleb(0);
+      const depthExp = new ByteWriter();
+      depthExp.bytes(nameBytes("__nori_depth"));
+      depthExp.u8(0x03);
+      depthExp.uleb(0);
+      const fuelExp = new ByteWriter();
+      fuelExp.bytes(nameBytes("__nori_fuel"));
+      fuelExp.u8(0x03);
+      fuelExp.uleb(1);
+      prefixWriter.bytes(section(7, vec([memExp.finish(), depthExp.finish(), fuelExp.finish()])));
     }
     prefix = prefixWriter.finish();
     if (cache) {
@@ -905,9 +953,18 @@ export function getWasmModule(bytes: Uint8Array): WebAssembly.Module {
   return module;
 }
 
+function resetWasmSandbox(instance: WebAssembly.Instance): void {
+  const depth = instance.exports["__nori_depth"];
+  const fuel = instance.exports["__nori_fuel"];
+  if (depth instanceof WebAssembly.Global) depth.value = 0;
+  if (fuel instanceof WebAssembly.Global) fuel.value = WASM_FUEL;
+}
+
 export async function instantiateWasm(bytes: Uint8Array): Promise<WebAssembly.Instance> {
   const module = getWasmModule(bytes);
-  return await WebAssembly.instantiate(module);
+  const instance = await WebAssembly.instantiate(module);
+  resetWasmSandbox(instance);
+  return instance;
 }
 
 export async function runWasmExport(
@@ -917,6 +974,7 @@ export async function runWasmExport(
   memoryInit?: Float64Array,
 ): Promise<number | bigint> {
   const instance = await instantiateWasm(bytes);
+  resetWasmSandbox(instance);
   const exp = instance.exports[name];
   if (typeof exp !== "function") throw new Error(`wasm export '${name}' not found`);
   if (memoryInit) {

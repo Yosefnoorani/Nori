@@ -13,6 +13,7 @@ import {
   type HostState,
   type ModuleAst,
   type RuntimeValue,
+  type QueryNode,
   type TableNode,
   type TypeNode,
 } from "@nori/core";
@@ -104,6 +105,7 @@ export class SqliteRuntimeHost {
       logs: [],
       tenant,
       net: [],
+      llm: [],
       charges: 0,
       journal: this.journal,
     };
@@ -195,11 +197,20 @@ function jsonToRuntime(value: unknown, type: TypeNode): RuntimeValue {
   return { t: "str", v: String(value ?? "") };
 }
 
+function valueHasSecret(v: RuntimeValue): boolean {
+  if (v.t === "secret") return true;
+  if (v.t === "slice") return v.v.some(valueHasSecret);
+  if (v.t === "record") return Object.values(v.v).some(valueHasSecret);
+  if (v.t === "result_ok" || v.t === "result_err") return valueHasSecret(v.v);
+  return false;
+}
+
 function runtimeToJson(v: RuntimeValue | null): unknown {
   if (!v) return null;
+  if (valueHasSecret(v)) return "[secret]";
   if (v.t === "f64" || v.t === "bool" || v.t === "str") return v.v;
   if (v.t === "i64") return v.v.toString();
-  if (v.t === "secret") return runtimeToJson(v.v);
+  if (v.t === "secret") return "[secret]";
   if (v.t === "slice_f64") return v.v;
   if (v.t === "slice") return v.v.map(runtimeToJson);
   if (v.t === "record") {
@@ -209,6 +220,57 @@ function runtimeToJson(v: RuntimeValue | null): unknown {
   if (v.t === "result_err") return { err: runtimeToJson(v.v) };
   if (v.t === "na") return null;
   return null;
+}
+
+const MAX_HEADER_BYTES = 256;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+function headerText(value: string | string[] | undefined): string | null {
+  if (value === undefined) return null;
+  if (Array.isArray(value)) {
+    if (value.length !== 1) return null;
+    return value[0] ?? null;
+  }
+  return value;
+}
+
+function validateHeader(name: string, value: string | string[] | undefined, required: boolean): string | undefined {
+  const text = headerText(value);
+  if (text === null || text === "") {
+    if (required) throw new HttpError(400, `${name} is required`);
+    return undefined;
+  }
+  if (CONTROL_CHARS.test(text) || Buffer.byteLength(text, "utf8") > MAX_HEADER_BYTES) {
+    throw new HttpError(400, `${name} is invalid`);
+  }
+  return text;
+}
+
+function publicError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.split("\n")[0]!.slice(0, 300);
+}
+
+function tenantScopedTable(table: TableNode): boolean {
+  return table.columns.some((c) => c.flags.includes("tenant") || c.name === "tenant");
+}
+
+function fnRequiresTenant(mod: ModuleAst, fn: FnNode): boolean {
+  const scoped = new Set(
+    mod.decls.filter((d): d is TableNode => d.kind === "table" && tenantScopedTable(d)).map((t) => t.name),
+  );
+  if (!scoped.size) return false;
+  if (fn.params.some((p) => p.cap && p.type.kind === "tablecap" && scoped.has(p.type.table))) return true;
+  const queries = new Map(mod.decls.filter((d): d is QueryNode => d.kind === "query").map((q) => [q.name, q]));
+  for (const ins of fn.body) {
+    if (ins.kind !== "assign" && ins.kind !== "side") continue;
+    if (ins.op !== "db.query" && ins.op !== "db.query_batch") continue;
+    const qn = ins.args[0]?.kind === "name" ? ins.args[0].name : "";
+    const q = queries.get(qn);
+    if (!q) continue;
+    if (scoped.has(q.table) || (q.joins ?? []).some((j) => scoped.has(j.table))) return true;
+  }
+  return fn.mode.fx === "db_read" || fn.mode.fx === "db_write";
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -242,7 +304,11 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 function send(res: ServerResponse, status: number, body: unknown): void {
   const text = JSON.stringify(body);
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-store",
+  });
   res.end(text);
 }
 
@@ -312,10 +378,9 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
           return;
         }
         const args = (body.args ?? []).map((arg, i) => jsonToRuntime(arg, valueParams[i]?.type ?? { kind: "prim", name: "str", line: 1 }));
-        const tenantHeader = req.headers["x-nori-tenant"];
-        const idemHeader = req.headers["x-idempotency-key"];
-        const tenant = typeof tenantHeader === "string" && tenantHeader ? tenantHeader : "default";
-        const idempotencyKey = typeof idemHeader === "string" && idemHeader ? idemHeader : undefined;
+        const tenantRequired = fnRequiresTenant(ast, fn);
+        const tenant = validateHeader("x-nori-tenant", req.headers["x-nori-tenant"], tenantRequired) ?? "default";
+        const idempotencyKey = validateHeader("x-idempotency-key", req.headers["x-idempotency-key"], false);
         const hostState = store.hostState(ast, tenant);
         const runOpts: Parameters<typeof runModule>[1] = {
           fn: fnName,
@@ -332,15 +397,15 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
           ok: result.ok,
           value: runtimeToJson(result.value),
           replayed: result.replayed ?? false,
-          logs: result.logs,
-          error: result.error,
+          logs: result.logs.map((line) => (line.includes("\"t\":\"secret\"") ? "[secret]" : line)),
+          error: result.error ? publicError(result.error) : result.error,
         });
         return;
       }
       send(res, 404, { ok: false, error: "not found" });
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
-      send(res, status, { ok: false, value: null, replayed: false, logs: [], error: err instanceof Error ? err.message : String(err) });
+      send(res, status, { ok: false, value: null, replayed: false, logs: [], error: publicError(err) });
     }
   });
 

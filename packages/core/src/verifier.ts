@@ -373,6 +373,10 @@ function checkIndirectCallee(
   leak(sliceVal, valueParams[0]);
 }
 
+function isSecretVal(v: ValueInfo | null | undefined): boolean {
+  return !!v && (v.secret || isSecretType(v.type));
+}
+
 function checkEffect(fn: FnNode, op: string, line: number, instr: number | null, out: Diagnostic[]): void {
   const allowed = FX_ALLOWS[fn.mode.fx] ?? new Set();
   if (op === "log" || op === "net.post" || op === "db.query" || op === "ai.infer") {
@@ -547,7 +551,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         }));
       }
     } else if (op === "log") {
-      if (vals.some((v) => v?.secret)) {
+      if (vals.some((v) => isSecretVal(v))) {
         out.push(diag({
           fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
           message: "secret value passed to log",
@@ -576,7 +580,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
             line,
           }));
         }
-        if (vals.slice(1).some((v) => v?.secret) && !conn.allowSecrets) {
+        if (vals.slice(1).some((v) => isSecretVal(v)) && !conn.allowSecrets) {
           out.push(diag({
             fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
             message: `secret sent to unauthorized domain '${conn.domain}'`,
@@ -663,7 +667,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
           line,
         }));
       }
-      if (vals.some((v) => v?.secret)) {
+      if (vals.some((v) => isSecretVal(v))) {
         out.push(diag({
           fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
           message: "secret value passed to ai.infer",
@@ -684,7 +688,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
       }
       defined.add(dest);
       let type: TypeNode = arithResult(op as Opcode, line);
-      let secret = vals.some((v) => v?.secret);
+      let secret = vals.some((v) => isSecretVal(v));
       if (op === "call") {
         const calleeName = args[0]?.kind === "name" ? args[0].name : "";
         const callee = sym.fns.get(calleeName);
@@ -723,6 +727,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         const src = vals[0]?.type;
         const inner = src && unwrapSecret(src).kind === "slice" ? (unwrapSecret(src) as { inner: TypeNode }).inner : prim("f64", line);
         type = inner;
+        if (isSecretType(inner)) secret = true;
       } else if (op.startsWith("str.") || op.startsWith("url.") || op === "json.stringify" || op === "hmac.sha256") {
         type = prim("str", line);
       } else if (op === "stats.rolling_mean" || op === "na.fill") {
@@ -782,7 +787,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
     } else if (ins.kind === "ret") {
       if (ins.value) {
         const v = resolveOperand(ins.value, env, ssa, fn, null, out);
-        if (v?.secret && !isSecretType(fn.ret)) {
+        if (v && isSecretVal(v) && !isSecretType(fn.ret)) {
           out.push(diag({
             fn: fn.name, instr: null, code: "E420_SECRET_LEAK",
             message: "secret value returned from function",
@@ -856,7 +861,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
 
   fn.body.forEach((ins: Instr, idx) => {
     if (ins.kind === "ret") {
-      if (ins.value && lookup(ins.value)?.secret && !isSecretType(fn.ret)) {
+      if (ins.value && isSecretVal(lookup(ins.value)) && !isSecretType(fn.ret)) {
         pushUnique(out, diag({
           fn: fn.name, instr: null, code: "E420_SECRET_LEAK",
           message: "secret value returned from function",
@@ -871,7 +876,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
     const args = ins.args;
     const dest = ins.kind === "assign" ? ins.dest : null;
     const line = ins.line;
-    if (op === "log" && args.some((a) => lookup(a)?.secret)) {
+    if (op === "log" && args.some((a) => isSecretVal(lookup(a)))) {
       pushUnique(out, diag({
         fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
         message: "secret value passed to log",
@@ -879,7 +884,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         line,
         fix: { startLine: line, endLine: line, replacement: `  // fixed: secret is not logged` },
       }));
-    } else if (op === "ai.infer" && args.some((a) => lookup(a)?.secret)) {
+    } else if (op === "ai.infer" && args.some((a) => isSecretVal(lookup(a)))) {
       pushUnique(out, diag({
         fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
         message: "secret value passed to ai.infer",
@@ -889,7 +894,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
     } else if (op === "net.post") {
       const connName = args[0]?.kind === "name" ? args[0].name : null;
       const conn = connName ? sym.connectors.get(connName) : undefined;
-      if (conn && args.slice(1).some((a) => lookup(a)?.secret) && !conn.allowSecrets) {
+      if (conn && args.slice(1).some((a) => isSecretVal(lookup(a))) && !conn.allowSecrets) {
         pushUnique(out, diag({
           fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
           message: `secret sent to unauthorized domain '${conn.domain}'`,
@@ -1099,6 +1104,7 @@ function verifyQueries(mod: ModuleAst, sym: Symbols, out: Diagnostic[]): void {
   }
 }
 
+/** Serialize every security-relevant non-function declaration field for cache fingerprints. */
 function serializeNonFn(d: TopLevel): string {
   switch (d.kind) {
     case "mod": return `mod ${d.name}`;
@@ -1134,6 +1140,7 @@ function serializeNonFn(d: TopLevel): string {
   }
 }
 
+/** Serialize every security-relevant function signature field; bodies are hashed separately. */
 function serializeFnInterface(fn: FnNode): string {
   const params = fn.params.map((p) => `${p.cap ? "cap " : ""}${p.name}:${typeToString(p.type)}`).join(",");
   const contracts = fn.contracts.map((c) => `${c.kind}:${c.expr}`).join(";");

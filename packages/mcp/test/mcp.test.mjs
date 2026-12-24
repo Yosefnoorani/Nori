@@ -119,6 +119,12 @@ test("nori-mcp returns structured errors for malformed input", async () => {
     const unknown = await rpc(proc, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "nori_nope", arguments: { source: "mod t" } } });
     assert.ok(unknown.error);
     assert.match(unknown.error.message, /unknown tool/);
+
+    const secret = readFileSync(resolve(root, "examples/05-break-secret.nori"), "utf8");
+    const refused = toolBody(await rpc(proc, { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "nori_run", arguments: { source: secret } } }));
+    assert.equal(refused.run, null);
+    assert.equal(refused.check.status, "error");
+    assert.ok(refused.check.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"));
   } finally {
     proc.kill();
   }

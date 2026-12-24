@@ -1,4 +1,5 @@
 import type { FnNode, Instr, ModuleAst, Operand, QueryNode, TypeNode } from "./ast.js";
+import { isSecretType } from "./ast.js";
 import { emitWasm, runWasmExport, wasmMagicOk } from "./wasm.js";
 import { evalStdlib, asList, asNums } from "./stdlib.js";
 import { isStdlibOp } from "./builtins.js";
@@ -68,6 +69,7 @@ export interface HostState {
   logs: string[];
   tenant: string;
   net: Array<{ connector: string; url: string; body: string }>;
+  llm: Array<{ schema: string; prompt: string }>;
   charges: number;
   journal?: DurableJournal;
   breakers?: Record<string, CircuitBreakerState>;
@@ -75,6 +77,27 @@ export interface HostState {
   maxSteps?: number;
   maxCallDepth?: number;
 }
+
+const FX_ALLOWS: Record<string, Set<string>> = {
+  pure: new Set(),
+  io: new Set(["log"]),
+  net: new Set(["log", "net.post", "ai.infer"]),
+  db_read: new Set(["log", "db.query"]),
+  db_write: new Set(["log", "db.query"]),
+  alloc: new Set(["log"]),
+};
+
+const FX_CALLEES: Record<string, Set<string>> = {
+  pure: new Set(["pure"]),
+  io: new Set(["pure", "io"]),
+  alloc: new Set(["pure", "io", "alloc"]),
+  net: new Set(["pure", "io", "net"]),
+  db_read: new Set(["pure", "io", "alloc", "db_read"]),
+  db_write: new Set(["pure", "io", "alloc", "db_read", "db_write"]),
+};
+
+const AI_INFER_COST = 0.001;
+const DECLASSIFY_OPS = new Set(["hmac.sha256", "webhook.verify"]);
 
 export interface RunOptions {
   fn?: string;
@@ -301,7 +324,11 @@ function queryRows(q: QueryNode, args: RuntimeValue[], host: HostState): Runtime
   const rows = host.tables[q.table] ?? [];
   const joinedTables = new Set((q.joins ?? []).map((j) => j.table));
   const primaryPreds = q.preds.filter((p) => !joinedTables.has(predTable(p.column, q.table)));
-  const match = rows.filter((row) => rowMatches(row, primaryPreds, q, args, host));
+  const visible = rows.filter((row) => {
+    const tenant = row.tenant;
+    return !tenant || tenant.t !== "str" || tenant.v === host.tenant;
+  });
+  const match = visible.filter((row) => rowMatches(row, primaryPreds, q, args, host));
   if (q.op === "insert" || q.op === "upsert") {
     const rec: Record<string, RuntimeValue> = {};
     q.columns.forEach((c, i) => {
@@ -392,10 +419,79 @@ function valueHasSecret(v: RuntimeValue): boolean {
   return false;
 }
 
+function wrapIfSecret(args: RuntimeValue[], produced: RuntimeValue): RuntimeValue {
+  if (produced.t === "secret") return produced;
+  if (args.some(valueHasSecret)) return { t: "secret", v: produced };
+  return produced;
+}
+
+function redactValue(v: RuntimeValue): string {
+  if (valueHasSecret(v)) return "[secret]";
+  if (v.t === "str") return v.v;
+  if (v.t === "f64" || v.t === "bool") return String(v.v);
+  if (v.t === "i64") return v.v.toString();
+  return JSON.stringify(v, (_k, val) => (typeof val === "bigint" ? val.toString() : val));
+}
+
 function netPayload(v: RuntimeValue): string {
   if (v.t === "secret") return netPayload(v.v);
   if (v.t === "str") return v.v;
   return JSON.stringify(v);
+}
+
+function assertNoSecret(v: RuntimeValue, sink: string): void {
+  if (valueHasSecret(v)) throw new RuntimeFault(`secret value rejected by ${sink}`, false);
+}
+
+function assertFx(fn: FnNode, op: string): void {
+  const allowed = FX_ALLOWS[fn.mode.fx] ?? new Set();
+  if ((op === "log" || op === "net.post" || op === "db.query" || op === "ai.infer") && !allowed.has(op)) {
+    throw new RuntimeFault(`fx=${fn.mode.fx} cannot invoke ${op}`, false);
+  }
+}
+
+function assertCalleeFx(fn: FnNode, callee: FnNode): void {
+  if (!(FX_CALLEES[fn.mode.fx] ?? new Set()).has(callee.mode.fx)) {
+    throw new RuntimeFault(`fx=${fn.mode.fx} cannot call ${callee.name} with fx=${callee.mode.fx}`, false);
+  }
+}
+
+function llmCapOf(fn: FnNode): { maxCost: number; timeoutMs: number } | null {
+  for (const p of fn.params) {
+    if (p.cap && p.type.kind === "llmcap" && p.type.maxCost > 0 && p.type.timeoutMs > 0) {
+      return { maxCost: p.type.maxCost, timeoutMs: p.type.timeoutMs };
+    }
+  }
+  return null;
+}
+
+function persistable(value: RuntimeValue): RuntimeValue {
+  if (valueHasSecret(value)) {
+    throw new RuntimeFault("secret value cannot be written to the durable journal", false);
+  }
+  return value;
+}
+
+function normalizeHost(host: string): string {
+  let h = host.trim().toLowerCase();
+  while (h.endsWith(".")) h = h.slice(0, -1);
+  return h;
+}
+
+export function urlHostAllowed(url: string, domain: string): boolean {
+  const allowed = normalizeHost(domain);
+  if (!allowed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  const host = normalizeHost(parsed.hostname);
+  if (!host) return false;
+  return host === allowed || host.endsWith(`.${allowed}`);
 }
 
 export function encodeRuntimeValue(v: RuntimeValue): string {
@@ -411,16 +507,6 @@ export function decodeRuntimeValue(raw: string): RuntimeValue {
 
 function stableArgsKey(args: RuntimeValue[]): string {
   return JSON.stringify(args, (_k, val) => (typeof val === "bigint" ? val.toString() : val));
-}
-
-function urlHostAllowed(url: string, domain: string): boolean {
-  if (!url.startsWith("http://") && !url.startsWith("https://")) return true;
-  try {
-    const host = new URL(url).hostname;
-    return host === domain || host.endsWith(`.${domain}`);
-  } catch {
-    return false;
-  }
 }
 
 function breakerOf(host: HostState, key: string): CircuitBreakerState {
@@ -511,7 +597,7 @@ function executeNetPost(
   }
   const urlText = url.t === "str" || url.t === "secret" ? netPayload(url) : "";
   const bodyText = body.t === "str" || body.t === "secret" ? netPayload(body) : JSON.stringify(body);
-  if (domain && !urlHostAllowed(urlText, domain)) {
+  if (!domain || !urlHostAllowed(urlText, domain)) {
     throw new RuntimeFault(`connector '${connector}' domain '${domain}' rejected URL host`, false);
   }
   const req = { connector, url: urlText, body: bodyText };
@@ -535,7 +621,7 @@ function runDurableStep(
     durable.replayed = true;
     return cached;
   }
-  const produced = execute();
+  const produced = persistable(execute());
   durable.journal.setStep(durable.runKey, k, produced);
   // Crash simulation happens after step k executes and persists, before step k+1.
   if (durable.failAtStep === k) {
@@ -589,6 +675,9 @@ function interpretFn(
     }
     if (ins.kind === "ret") {
       const value = ins.value ? resolve(ins.value, env, ssa, host) : { t: "null" as const };
+      if (valueHasSecret(value) && !isSecretType(fn.ret)) {
+        throw new RuntimeFault("secret value returned from function", false);
+      }
       const postError = checkFnContracts(fn, args, "post", value);
       if (postError) throw new Error(postError);
       return value;
@@ -649,33 +738,61 @@ function interpretFn(
       const name = iargs[0]?.kind === "name" ? iargs[0].name : "";
       const callee = fns.get(name);
       if (!callee) throw new Error(`unknown fn ${name}`);
+      assertCalleeFx(fn, callee);
       const cargs = iargs.slice(1).map((a) => resolve(a, env, ssa, host));
+      const valueParams = callee.params.filter((p) => !p.cap);
+      valueParams.forEach((p, i) => {
+        const arg = cargs[i];
+        if (arg && valueHasSecret(arg) && !isSecretType(p.type)) {
+          throw new RuntimeFault(`secret value passed to non-secret parameter '${p.name}' of ${callee.name}`, false);
+        }
+      });
       produced = interpretFn(callee, mod, cargs, host, { ...ctx, depth: ctx.depth + 1 });
     } else if (op === "try") {
       const r = resolve(iargs[0]!, env, ssa, host);
       if (r.t === "result_err") throw new Error(r.v.t === "str" ? r.v.v : "error");
       produced = r.t === "result_ok" ? r.v : r;
     } else if (op === "log") {
+      assertFx(fn, "log");
       const v = resolve(iargs[0]!, env, ssa, host);
-      const text = v.t === "str" ? v.v : v.t === "f64" ? String(v.v) : v.t === "secret" ? "[secret]" : JSON.stringify(v);
+      const text = redactValue(v);
       host.logs.push(text);
       produced = { t: "str", v: text };
     } else if (op === "net.post") {
+      assertFx(fn, "net.post");
       const connector = iargs[0]?.kind === "name" ? iargs[0].name : "unknown";
       produced = runDurableStep(ctx, () => withPolicy(fn, host, fnCtx, [fn.name, connector], () => (
         executeNetPost(fn, mod, iargs, env, ssa, host)
       )));
     } else if (op === "db.query") {
+      assertFx(fn, "db.query");
       const qn = iargs[0]?.kind === "name" ? iargs[0].name : "";
       const q = queries.get(qn);
       if (!q) throw new Error(`unknown query ${qn}`);
       const qargs = iargs.slice(1).map((a) => resolve(a, env, ssa, host));
+      q.params.forEach((param, i) => {
+        const arg = qargs[i];
+        if (arg && valueHasSecret(arg) && !isSecretType(param.type)) {
+          throw new RuntimeFault(`secret value passed to non-secret query parameter '${param.name}' of ${q.name}`, false);
+        }
+      });
       const exec = () => withPolicy(fn, host, fnCtx, [fn.name], () => queryRows(q, qargs, host));
       produced = isDurableStep(op, iargs, queries) ? runDurableStep(ctx, exec) : exec();
     } else if (op === "ai.infer") {
-      produced = runDurableStep(ctx, () => withPolicy(fn, host, fnCtx, [fn.name], () => (
-        { t: "record", v: { schema: { t: "str", v: schema ?? "" }, text: { t: "str", v: "inferred" } } }
-      )));
+      assertFx(fn, "ai.infer");
+      const cap = llmCapOf(fn);
+      if (!cap) throw new RuntimeFault("ai.infer requires an LlmCap<max_cost, timeout> parameter", false);
+      const prompt = iargs[1] ? resolve(iargs[1], env, ssa, host) : iargs[0] ? resolve(iargs[0], env, ssa, host) : { t: "str" as const, v: "" };
+      assertNoSecret(prompt, "ai.infer");
+      if (host.charges + AI_INFER_COST > cap.maxCost) {
+        throw new RuntimeFault(`ai.infer exceeded LlmCap max_cost ${cap.maxCost}`, false);
+      }
+      produced = runDurableStep(ctx, () => withPolicy(fn, host, fnCtx, [fn.name], () => {
+        host.charges += AI_INFER_COST;
+        const promptText = prompt.t === "str" ? prompt.v : redactValue(prompt);
+        host.llm.push({ schema: schema ?? "", prompt: promptText });
+        return { t: "record", v: { schema: { t: "str", v: schema ?? "" }, text: { t: "str", v: "inferred" } } };
+      }));
     } else if (isStdlibOp(op)) {
       const rawNames = iargs.map((a) => a.kind === "name" ? a.name : "");
       const vals = iargs.map((a) => {
@@ -683,10 +800,24 @@ function interpretFn(
         if (a.kind === "name" && queries.has(a.name)) return { t: "str" as const, v: a.name };
         return resolve(a, env, ssa, host);
       });
+      if (op === "db.query_batch") {
+        assertFx(fn, "db.query");
+        const qn = rawNames[0] ?? "";
+        const q = queries.get(qn);
+        if (q) {
+          for (const key of vals.slice(1)) {
+            const first = q.params[0];
+            if (first && valueHasSecret(key) && !isSecretType(first.type)) {
+              throw new RuntimeFault(`secret value passed to non-secret query parameter '${first.name}' of ${q.name}`, false);
+            }
+          }
+        }
+      }
       const got = evalStdlib(op, vals, rawNames, {
         callFn: (name, cargs) => {
           const callee = fns.get(name);
           if (!callee) throw new Error(`unknown fn ${name}`);
+          assertCalleeFx(fn, callee);
           return interpretFn(callee, mod, cargs, host, { ...ctx, depth: ctx.depth + 1 });
         },
         queryBatch: (name, keys) => {
@@ -695,7 +826,7 @@ function interpretFn(
           return { t: "slice", v: keys.map((k) => queryRows(q, [k], host)) };
         },
       });
-      if (got) produced = got;
+      if (got) produced = DECLASSIFY_OPS.has(op) ? got : wrapIfSecret(vals, got);
     }
     if (ins.kind === "assign") ssa.set(ins.dest, produced);
     pc++;
@@ -737,6 +868,7 @@ export function defaultHost(): HostState {
     logs: [],
     tenant: "t1",
     net: [],
+    llm: [],
     charges: 0,
   };
 }
@@ -750,6 +882,7 @@ function mergeHost(opts: RunOptions): HostState {
         logs: partial.logs ?? [],
         tenant: partial.tenant ?? base.tenant,
         net: partial.net ?? [],
+        llm: partial.llm ?? [],
         charges: partial.charges ?? 0,
       }
     : base;
@@ -759,6 +892,7 @@ function mergeHost(opts: RunOptions): HostState {
     partial.logs = host.logs;
     partial.tenant = host.tenant;
     partial.net = host.net;
+    partial.llm = host.llm;
     partial.charges = host.charges;
   }
   const target = (partial ?? host) as HostState;
@@ -896,7 +1030,7 @@ export async function runModule(
       depth: 1,
       maxCallDepth,
     });
-    if (durable) durable.journal.setCompleted(durable.runKey, value);
+    if (durable) durable.journal.setCompleted(durable.runKey, persistable(value));
     const result: RunResult = {
       ok: true,
       value,
