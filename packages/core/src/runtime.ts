@@ -3,6 +3,7 @@ import { isSecretType } from "./ast.js";
 import { emitWasm, runWasmExport, wasmMagicOk } from "./wasm.js";
 import { evalStdlib, asList, asNums } from "./stdlib.js";
 import { isStdlibOp } from "./builtins.js";
+import { sha256Hex } from "./sha256.js";
 
 export type RuntimeValue =
   | { t: "f64"; v: number }
@@ -18,16 +19,30 @@ export type RuntimeValue =
   | { t: "na" }
   | { t: "null" };
 
+export type IdempotencyStatus = "started" | "completed";
+
+export interface IdempotencyRecord {
+  fingerprint: string;
+  fn: string;
+  status: IdempotencyStatus;
+  result: RuntimeValue | null;
+  createdAt: number;
+  completedAt: number | null;
+}
+
 export interface DurableJournal {
   getStep(runKey: string, stepIdx: number): RuntimeValue | null;
   setStep(runKey: string, stepIdx: number, value: RuntimeValue): void;
   getCompleted(runKey: string): RuntimeValue | null;
   setCompleted(runKey: string, value: RuntimeValue): void;
+  getIdempotency?(tenant: string, key: string): IdempotencyRecord | null;
+  putIdempotency?(tenant: string, key: string, record: IdempotencyRecord): void;
 }
 
 export class MemoryJournal implements DurableJournal {
   private readonly steps = new Map<string, RuntimeValue>();
   private readonly completed = new Map<string, RuntimeValue>();
+  private readonly idempotency = new Map<string, IdempotencyRecord>();
 
   getStep(runKey: string, stepIdx: number): RuntimeValue | null {
     return this.steps.get(`${runKey}#${stepIdx}`) ?? null;
@@ -44,11 +59,53 @@ export class MemoryJournal implements DurableJournal {
   setCompleted(runKey: string, value: RuntimeValue): void {
     this.completed.set(runKey, value);
   }
+
+  getIdempotency(tenant: string, key: string): IdempotencyRecord | null {
+    return this.idempotency.get(`${tenant}\0${key}`) ?? null;
+  }
+
+  putIdempotency(tenant: string, key: string, record: IdempotencyRecord): void {
+    this.idempotency.set(`${tenant}\0${key}`, record);
+  }
 }
+
+export type CircuitBreakerStatus = "closed" | "open" | "half_open";
 
 export interface CircuitBreakerState {
   failures: number;
   open: boolean;
+  status: CircuitBreakerStatus;
+  openedAt: number;
+  cooldownMs: number;
+  halfOpenInFlight: boolean;
+}
+
+export const DEFAULT_BREAKER_COOLDOWN_MS = 1000;
+
+export class CircuitBreakerRegistry {
+  readonly states: Record<string, CircuitBreakerState> = {};
+
+  constructor(readonly cooldownMs: number = DEFAULT_BREAKER_COOLDOWN_MS) {}
+
+  snapshot(): Record<string, { status: CircuitBreakerStatus; failures: number; openedAt: number; cooldownMs: number }> {
+    const out: Record<string, { status: CircuitBreakerStatus; failures: number; openedAt: number; cooldownMs: number }> = {};
+    for (const [key, state] of Object.entries(this.states)) {
+      out[key] = {
+        status: state.status,
+        failures: state.failures,
+        openedAt: state.openedAt,
+        cooldownMs: state.cooldownMs,
+      };
+    }
+    return out;
+  }
+
+  load(snapshot: Record<string, Partial<CircuitBreakerState> & { failures?: number; open?: boolean }>): void {
+    for (const key of Object.keys(this.states)) delete this.states[key];
+    for (const [key, raw] of Object.entries(snapshot)) {
+      this.states[key] = normalizeBreaker(raw, this.cooldownMs);
+    }
+  }
 }
 
 export interface NetRequest {
@@ -56,6 +113,16 @@ export interface NetRequest {
   url: string;
   body: string;
 }
+
+export interface HttpTransportRequest {
+  connector: string;
+  url: string;
+  body: string;
+  timeoutMs: number;
+  domain: string;
+}
+
+export type HttpTransport = (req: HttpTransportRequest) => RuntimeValue | Promise<RuntimeValue>;
 
 export const DEFAULT_MAX_STEPS = 100_000;
 export const DEFAULT_MAX_CALL_DEPTH = 256;
@@ -73,7 +140,10 @@ export interface HostState {
   charges: number;
   journal?: DurableJournal;
   breakers?: Record<string, CircuitBreakerState>;
+  breakerRegistry?: CircuitBreakerRegistry;
+  breakerCooldownMs?: number;
   netHandler?: (req: NetRequest) => RuntimeValue;
+  httpTransport?: HttpTransport;
   maxSteps?: number;
   maxCallDepth?: number;
 }
@@ -108,6 +178,7 @@ export interface RunOptions {
   journal?: DurableJournal;
   tenant?: string;
   netHandler?: (req: NetRequest) => RuntimeValue;
+  httpTransport?: HttpTransport;
   failAtStep?: number;
   maxSteps?: number;
   maxCallDepth?: number;
@@ -123,6 +194,7 @@ export interface RunResult {
   host: HostState;
   replayed?: boolean;
   journalSteps?: number;
+  conflict?: boolean;
 }
 
 interface DurableRun {
@@ -509,34 +581,101 @@ function stableArgsKey(args: RuntimeValue[]): string {
   return JSON.stringify(args, (_k, val) => (typeof val === "bigint" ? val.toString() : val));
 }
 
-function breakerOf(host: HostState, key: string): CircuitBreakerState {
+export function requestFingerprint(fnName: string, args: RuntimeValue[]): string {
+  return sha256Hex(`${fnName}\n${encodeRuntimeValue({ t: "slice", v: args })}`);
+}
+
+function wallMs(): number {
+  return Date.now();
+}
+
+function breakerCooldownOf(host: HostState): number {
+  const raw = host.breakerCooldownMs ?? host.breakerRegistry?.cooldownMs ?? DEFAULT_BREAKER_COOLDOWN_MS;
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_BREAKER_COOLDOWN_MS;
+}
+
+function normalizeBreaker(
+  raw: Partial<CircuitBreakerState> & { failures?: number; open?: boolean },
+  cooldownMs: number,
+): CircuitBreakerState {
+  const failures = typeof raw.failures === "number" && Number.isFinite(raw.failures) ? Math.max(0, Math.floor(raw.failures)) : 0;
+  const status: CircuitBreakerStatus = raw.status === "open" || raw.status === "half_open" || raw.status === "closed"
+    ? raw.status
+    : raw.open ? "open" : "closed";
+  return {
+    failures,
+    open: status === "open" || status === "half_open",
+    status,
+    openedAt: typeof raw.openedAt === "number" && Number.isFinite(raw.openedAt) ? raw.openedAt : 0,
+    cooldownMs: typeof raw.cooldownMs === "number" && Number.isFinite(raw.cooldownMs) ? raw.cooldownMs : cooldownMs,
+    halfOpenInFlight: raw.halfOpenInFlight === true,
+  };
+}
+
+function breakerStore(host: HostState): Record<string, CircuitBreakerState> {
+  if (host.breakerRegistry) {
+    host.breakers = host.breakerRegistry.states;
+    return host.breakerRegistry.states;
+  }
   if (!host.breakers) host.breakers = {};
-  const cur = host.breakers[key];
-  if (cur) return cur;
-  const created = { failures: 0, open: false };
-  host.breakers[key] = created;
+  return host.breakers;
+}
+
+function breakerOf(host: HostState, key: string): CircuitBreakerState {
+  const store = breakerStore(host);
+  const cur = store[key];
+  if (cur) {
+    const normalized = normalizeBreaker(cur, breakerCooldownOf(host));
+    store[key] = normalized;
+    return normalized;
+  }
+  const created = normalizeBreaker({ failures: 0, open: false, status: "closed" }, breakerCooldownOf(host));
+  store[key] = created;
   return created;
 }
 
 export function resetCircuitBreakers(host: HostState): void {
   host.breakers = {};
+  if (host.breakerRegistry) host.breakerRegistry.load({});
 }
 
 function assertCircuitClosed(host: HostState, key: string): void {
   const b = breakerOf(host, key);
-  if (b.open) throw new RuntimeFault(`circuit breaker open for '${key}'`, false);
+  if (b.status === "open") {
+    const cooldown = b.cooldownMs || breakerCooldownOf(host);
+    if (wallMs() - b.openedAt >= cooldown) {
+      b.status = "half_open";
+      b.open = true;
+      b.halfOpenInFlight = true;
+      return;
+    }
+    throw new RuntimeFault(`circuit breaker open for '${key}'`, false);
+  }
+  if (b.status === "half_open") {
+    if (b.halfOpenInFlight) throw new RuntimeFault(`circuit breaker open for '${key}'`, false);
+    b.halfOpenInFlight = true;
+  }
 }
 
 function recordSuccess(host: HostState, key: string): void {
   const b = breakerOf(host, key);
   b.failures = 0;
   b.open = false;
+  b.status = "closed";
+  b.openedAt = 0;
+  b.halfOpenInFlight = false;
 }
 
 function recordFailure(host: HostState, key: string, threshold: number): void {
   const b = breakerOf(host, key);
   b.failures += 1;
-  if (threshold > 0 && b.failures >= threshold) b.open = true;
+  b.halfOpenInFlight = false;
+  if (b.status === "half_open" || (threshold > 0 && b.failures >= threshold)) {
+    b.open = true;
+    b.status = "open";
+    b.openedAt = wallMs();
+    b.cooldownMs = breakerCooldownOf(host);
+  }
 }
 
 function checkTimeout(fn: FnNode, ctx: ExecCtx): void {
@@ -546,7 +685,13 @@ function checkTimeout(fn: FnNode, ctx: ExecCtx): void {
   }
 }
 
-function withPolicy<T>(fn: FnNode, host: HostState, ctx: ExecCtx, keys: string[], execute: () => T): T {
+async function withPolicy<T>(
+  fn: FnNode,
+  host: HostState,
+  ctx: ExecCtx,
+  keys: string[],
+  execute: () => T | Promise<T>,
+): Promise<T> {
   const retries = fn.policy?.retry ?? 0;
   const threshold = fn.policy?.circuitBreaker ?? 0;
   for (const key of keys) assertCircuitClosed(host, key);
@@ -554,7 +699,8 @@ function withPolicy<T>(fn: FnNode, host: HostState, ctx: ExecCtx, keys: string[]
   let last: unknown = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const value = execute();
+      const value = await execute();
+      checkTimeout(fn, ctx);
       for (const key of keys) recordSuccess(host, key);
       return value;
     } catch (err) {
@@ -562,9 +708,10 @@ function withPolicy<T>(fn: FnNode, host: HostState, ctx: ExecCtx, keys: string[]
       const transient = err instanceof RuntimeFault ? err.transient : true;
       if (!transient) throw err;
       for (const key of keys) recordFailure(host, key, threshold);
-      const opened = keys.some((key) => breakerOf(host, key).open);
+      const opened = keys.some((key) => breakerOf(host, key).status === "open");
       if (opened) throw new RuntimeFault(`circuit breaker open for '${keys[0]}'`, false);
       if (attempt === retries) break;
+      checkTimeout(fn, ctx);
     }
   }
   throw last instanceof Error ? last : new Error(String(last));
@@ -578,14 +725,14 @@ function isDurableStep(op: string, iargs: Operand[], queries: Map<string, QueryN
   return !!q && (q.op === "insert" || q.op === "upsert");
 }
 
-function executeNetPost(
+async function executeNetPost(
   fn: FnNode,
   mod: ModuleAst,
   iargs: Operand[],
   env: Map<string, RuntimeValue>,
   ssa: Map<number, RuntimeValue>,
   host: HostState,
-): RuntimeValue {
+): Promise<RuntimeValue> {
   const connector = iargs[0]?.kind === "name" ? iargs[0].name : "unknown";
   const url = resolve(iargs[1]!, env, ssa, host);
   const body = iargs[2] ? resolve(iargs[2], env, ssa, host) : { t: "str" as const, v: "" };
@@ -602,26 +749,31 @@ function executeNetPost(
   }
   const req = { connector, url: urlText, body: bodyText };
   let produced: RuntimeValue = { t: "str", v: "ok" };
-  if (host.netHandler) produced = host.netHandler(req);
+  if (host.httpTransport) {
+    const timeoutMs = fn.policy?.timeoutMs && fn.policy.timeoutMs > 0 ? fn.policy.timeoutMs : 5000;
+    produced = await host.httpTransport({ connector, url: urlText, body: bodyText, timeoutMs, domain });
+  } else if (host.netHandler) {
+    produced = host.netHandler(req);
+  }
   host.net.push(req);
   return produced.t === "str" || produced.t === "record" || produced.t === "result_ok" || produced.t === "result_err"
     ? produced
     : { t: "str", v: formatValue(produced) };
 }
 
-function runDurableStep(
+async function runDurableStep(
   ctx: ExecCtx,
-  execute: () => RuntimeValue,
-): RuntimeValue {
+  execute: () => RuntimeValue | Promise<RuntimeValue>,
+): Promise<RuntimeValue> {
   const durable = ctx.durable;
-  if (!durable) return execute();
+  if (!durable) return await execute();
   const k = durable.step++;
   const cached = durable.journal.getStep(durable.runKey, k);
   if (cached) {
     durable.replayed = true;
     return cached;
   }
-  const produced = persistable(execute());
+  const produced = persistable(await execute());
   durable.journal.setStep(durable.runKey, k, produced);
   // Crash simulation happens after step k executes and persists, before step k+1.
   if (durable.failAtStep === k) {
@@ -630,13 +782,13 @@ function runDurableStep(
   return produced;
 }
 
-function interpretFn(
+async function interpretFn(
   fn: FnNode,
   mod: ModuleAst,
   args: RuntimeValue[],
   host: HostState,
   ctx: ExecCtx,
-): RuntimeValue {
+): Promise<RuntimeValue> {
   const env = new Map<string, RuntimeValue>();
   const valueParams = fn.params.filter((p) => !p.cap);
   valueParams.forEach((p, i) => env.set(p.name, args[i] ?? { t: "null" }));
@@ -656,6 +808,7 @@ function interpretFn(
   let pc = 0;
   while (pc < fn.body.length) {
     if (++ctx.budget.steps > ctx.maxSteps) throw new Error(`step limit ${ctx.maxSteps} exceeded`);
+    checkTimeout(fn, fnCtx);
     const ins: Instr = fn.body[pc]!;
     if (ins.kind === "label") { pc++; continue; }
     if (ins.kind === "br_if") {
@@ -747,7 +900,7 @@ function interpretFn(
           throw new RuntimeFault(`secret value passed to non-secret parameter '${p.name}' of ${callee.name}`, false);
         }
       });
-      produced = interpretFn(callee, mod, cargs, host, { ...ctx, depth: ctx.depth + 1 });
+      produced = await interpretFn(callee, mod, cargs, host, { ...ctx, depth: ctx.depth + 1 });
     } else if (op === "try") {
       const r = resolve(iargs[0]!, env, ssa, host);
       if (r.t === "result_err") throw new Error(r.v.t === "str" ? r.v.v : "error");
@@ -761,7 +914,7 @@ function interpretFn(
     } else if (op === "net.post") {
       assertFx(fn, "net.post");
       const connector = iargs[0]?.kind === "name" ? iargs[0].name : "unknown";
-      produced = runDurableStep(ctx, () => withPolicy(fn, host, fnCtx, [fn.name, connector], () => (
+      produced = await runDurableStep(ctx, () => withPolicy(fn, host, fnCtx, [fn.name, connector], () => (
         executeNetPost(fn, mod, iargs, env, ssa, host)
       )));
     } else if (op === "db.query") {
@@ -777,7 +930,7 @@ function interpretFn(
         }
       });
       const exec = () => withPolicy(fn, host, fnCtx, [fn.name], () => queryRows(q, qargs, host));
-      produced = isDurableStep(op, iargs, queries) ? runDurableStep(ctx, exec) : exec();
+      produced = isDurableStep(op, iargs, queries) ? await runDurableStep(ctx, exec) : await exec();
     } else if (op === "ai.infer") {
       assertFx(fn, "ai.infer");
       const cap = llmCapOf(fn);
@@ -787,7 +940,7 @@ function interpretFn(
       if (host.charges + AI_INFER_COST > cap.maxCost) {
         throw new RuntimeFault(`ai.infer exceeded LlmCap max_cost ${cap.maxCost}`, false);
       }
-      produced = runDurableStep(ctx, () => withPolicy(fn, host, fnCtx, [fn.name], () => {
+      produced = await runDurableStep(ctx, () => withPolicy(fn, host, fnCtx, [fn.name], () => {
         host.charges += AI_INFER_COST;
         const promptText = prompt.t === "str" ? prompt.v : redactValue(prompt);
         host.llm.push({ schema: schema ?? "", prompt: promptText });
@@ -813,8 +966,8 @@ function interpretFn(
           }
         }
       }
-      const got = evalStdlib(op, vals, rawNames, {
-        callFn: (name, cargs) => {
+      const got = await evalStdlib(op, vals, rawNames, {
+        callFn: async (name, cargs) => {
           const callee = fns.get(name);
           if (!callee) throw new Error(`unknown fn ${name}`);
           assertCalleeFx(fn, callee);
@@ -899,6 +1052,11 @@ function mergeHost(opts: RunOptions): HostState {
   target.tenant = opts.tenant ?? target.tenant;
   if (partial?.journal) target.journal = partial.journal;
   if (partial?.breakers) target.breakers = partial.breakers;
+  if (partial?.breakerRegistry) {
+    target.breakerRegistry = partial.breakerRegistry;
+    target.breakers = partial.breakerRegistry.states;
+  }
+  if (partial?.breakerCooldownMs !== undefined) target.breakerCooldownMs = partial.breakerCooldownMs;
   if (partial?.maxSteps !== undefined) target.maxSteps = partial.maxSteps;
   if (partial?.maxCallDepth !== undefined) target.maxCallDepth = partial.maxCallDepth;
   if (opts.journal) target.journal = opts.journal;
@@ -906,6 +1064,8 @@ function mergeHost(opts: RunOptions): HostState {
   if (opts.maxCallDepth !== undefined) target.maxCallDepth = opts.maxCallDepth;
   const handler = opts.netHandler ?? partial?.netHandler;
   if (handler) target.netHandler = handler;
+  const transport = opts.httpTransport ?? partial?.httpTransport;
+  if (transport) target.httpTransport = transport;
   return target;
 }
 
@@ -950,8 +1110,37 @@ export async function runModule(
   if (journaling && host.journal) {
     const idem = opts.idempotencyKey ?? stableArgsKey(args);
     const runKey = `${host.tenant}:${fn.name}:${idem}`;
-    const completed = host.journal.getCompleted(runKey);
+    const fingerprint = requestFingerprint(fn.name, args);
+    const existing = host.journal.getIdempotency?.(host.tenant, idem) ?? null;
+    if (existing && existing.fingerprint !== fingerprint) {
+      return {
+        ok: false,
+        value: null,
+        error: "IDEMPOTENCY_CONFLICT",
+        logs: host.logs,
+        usedWasm: false,
+        wasmMs: null,
+        host,
+        replayed: false,
+        journalSteps: 0,
+        conflict: true,
+      };
+    }
+    const completed = existing?.status === "completed" && existing.result
+      ? existing.result
+      : host.journal.getCompleted(runKey);
     if (completed) {
+      if (host.journal.putIdempotency && !existing) {
+        const now = wallMs();
+        host.journal.putIdempotency(host.tenant, idem, {
+          fingerprint,
+          fn: fn.name,
+          status: "completed",
+          result: persistable(completed),
+          createdAt: now,
+          completedAt: now,
+        });
+      }
       return {
         ok: true,
         value: completed,
@@ -963,6 +1152,16 @@ export async function runModule(
         replayed: true,
         journalSteps: 0,
       };
+    }
+    if (host.journal.putIdempotency && !existing) {
+      host.journal.putIdempotency(host.tenant, idem, {
+        fingerprint,
+        fn: fn.name,
+        status: "started",
+        result: null,
+        createdAt: wallMs(),
+        completedAt: null,
+      });
     }
     durable = { journal: host.journal, runKey, step: 0, replayed: false };
     if (opts.failAtStep !== undefined) durable.failAtStep = opts.failAtStep;
@@ -1022,7 +1221,7 @@ export async function runModule(
   try {
     const maxSteps = normalizeLimit(host.maxSteps ?? opts.maxSteps, DEFAULT_MAX_STEPS);
     const maxCallDepth = normalizeLimit(host.maxCallDepth ?? opts.maxCallDepth, DEFAULT_MAX_CALL_DEPTH);
-    const value = interpretFn(fn, mod, args, host, {
+    const value = await interpretFn(fn, mod, args, host, {
       durable,
       startedAt: nowMs(),
       budget: { steps: 0 },
@@ -1030,7 +1229,23 @@ export async function runModule(
       depth: 1,
       maxCallDepth,
     });
-    if (durable) durable.journal.setCompleted(durable.runKey, persistable(value));
+    if (durable) {
+      const stored = persistable(value);
+      durable.journal.setCompleted(durable.runKey, stored);
+      const idem = opts.idempotencyKey ?? stableArgsKey(args);
+      if (durable.journal.putIdempotency) {
+        const prior = durable.journal.getIdempotency?.(host.tenant, idem);
+        const now = wallMs();
+        durable.journal.putIdempotency(host.tenant, idem, {
+          fingerprint: requestFingerprint(fn.name, args),
+          fn: fn.name,
+          status: "completed",
+          result: stored,
+          createdAt: prior?.createdAt ?? now,
+          completedAt: now,
+        });
+      }
+    }
     const result: RunResult = {
       ok: true,
       value,

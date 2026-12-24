@@ -64,11 +64,11 @@ function stddev(xs: number[]): number {
 }
 
 export interface StdlibCtx {
-  callFn: (name: string, args: RuntimeValue[]) => RuntimeValue;
+  callFn: (name: string, args: RuntimeValue[]) => RuntimeValue | Promise<RuntimeValue>;
   queryBatch: (name: string, keys: RuntimeValue[]) => RuntimeValue;
 }
 
-export function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[], ctx: StdlibCtx): RuntimeValue | null {
+export async function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[], ctx: StdlibCtx): Promise<RuntimeValue | null> {
   switch (op) {
     case "min.f64": return { t: "f64", v: Math.min(num(args[0]!), num(args[1]!)) };
     case "max.f64": return { t: "f64", v: Math.max(num(args[0]!), num(args[1]!)) };
@@ -102,14 +102,22 @@ export function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[],
       }
       return xs[idx] ?? { t: "null" };
     }
-    case "slice.map": return { t: "slice", v: asList(args[0]!).map((x) => ctx.callFn(rawNames[1]!, [x])) };
-    case "slice.filter": return { t: "slice", v: asList(args[0]!).filter((x) => {
-      const r = ctx.callFn(rawNames[1]!, [x]);
-      return r.t === "bool" ? r.v : num(r) !== 0;
-    }) };
+    case "slice.map": {
+      const out: RuntimeValue[] = [];
+      for (const x of asList(args[0]!)) out.push(await ctx.callFn(rawNames[1]!, [x]));
+      return { t: "slice", v: out };
+    }
+    case "slice.filter": {
+      const kept: RuntimeValue[] = [];
+      for (const x of asList(args[0]!)) {
+        const r = await ctx.callFn(rawNames[1]!, [x]);
+        if (r.t === "bool" ? r.v : num(r) !== 0) kept.push(x);
+      }
+      return { t: "slice", v: kept };
+    }
     case "slice.reduce": {
       let acc = args[2] ?? { t: "f64", v: 0 };
-      for (const x of asList(args[0]!)) acc = ctx.callFn(rawNames[1]!, [acc, x]);
+      for (const x of asList(args[0]!)) acc = await ctx.callFn(rawNames[1]!, [acc, x]);
       return acc;
     }
     case "slice.zip": {
@@ -121,13 +129,13 @@ export function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[],
     }
     case "slice.flat_map": {
       const out: RuntimeValue[] = [];
-      for (const x of asList(args[0]!)) out.push(...asList(ctx.callFn(rawNames[1]!, [x])));
+      for (const x of asList(args[0]!)) out.push(...asList(await ctx.callFn(rawNames[1]!, [x])));
       return { t: "slice", v: out };
     }
     case "slice.group_by": {
       const groups = new Map<string, RuntimeValue[]>();
       for (const x of asList(args[0]!)) {
-        const k = str(ctx.callFn(rawNames[1]!, [x]));
+        const k = str(await ctx.callFn(rawNames[1]!, [x]));
         const g = groups.get(k) ?? [];
         g.push(x);
         groups.set(k, g);
@@ -153,14 +161,20 @@ export function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[],
       for (let i = 0; i < xs.length; i += n) out.push({ t: "slice", v: xs.slice(i, i + n) });
       return { t: "slice", v: out };
     }
-    case "slice.any": return { t: "bool", v: asList(args[0]!).some((x) => {
-      const r = ctx.callFn(rawNames[1]!, [x]);
-      return r.t === "bool" ? r.v : num(r) !== 0;
-    }) };
-    case "slice.all": return { t: "bool", v: asList(args[0]!).every((x) => {
-      const r = ctx.callFn(rawNames[1]!, [x]);
-      return r.t === "bool" ? r.v : num(r) !== 0;
-    }) };
+    case "slice.any": {
+      for (const x of asList(args[0]!)) {
+        const r = await ctx.callFn(rawNames[1]!, [x]);
+        if (r.t === "bool" ? r.v : num(r) !== 0) return { t: "bool", v: true };
+      }
+      return { t: "bool", v: false };
+    }
+    case "slice.all": {
+      for (const x of asList(args[0]!)) {
+        const r = await ctx.callFn(rawNames[1]!, [x]);
+        if (!(r.t === "bool" ? r.v : num(r) !== 0)) return { t: "bool", v: false };
+      }
+      return { t: "bool", v: true };
+    }
     case "str.split": return { t: "slice", v: str(args[0]!).split(str(args[1]!)).map((s) => ({ t: "str" as const, v: s })) };
     case "str.join": return { t: "str", v: asList(args[0]!).map(str).join(str(args[1]!)) };
     case "str.trim": return { t: "str", v: str(args[0]!).trim() };
@@ -200,16 +214,20 @@ export function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[],
     case "result.err": return { t: "result_err", v: args[0] ?? { t: "str", v: "error" } };
     case "result.unwrap_or": return args[0]?.t === "result_ok" ? args[0].v : (args[1] ?? { t: "null" });
     case "result.is_ok": return { t: "bool", v: args[0]?.t === "result_ok" };
-    case "async.spawn": return ctx.callFn(rawNames[0]!, args.slice(1));
+    case "async.spawn": return await ctx.callFn(rawNames[0]!, args.slice(1));
     case "async.await": return args[0] ?? { t: "null" };
-    case "async.fanout": return { t: "slice", v: args.slice(1).map((a) => ctx.callFn(rawNames[0]!, [a])) };
+    case "async.fanout": {
+      const out: RuntimeValue[] = [];
+      for (const a of args.slice(1)) out.push(await ctx.callFn(rawNames[0]!, [a]));
+      return { t: "slice", v: out };
+    }
     case "rate.limit": return { t: "bool", v: num(args[0]!) <= num(args[1]!) };
     case "actor.send": return { t: "str", v: `sent:${str(args[0]!)}` };
     case "actor.recv": return args[0] ?? { t: "null" };
     case "policy.retry": {
       let last: unknown = null;
       for (let attempt = 0; attempt < 3; attempt++) {
-        try { return ctx.callFn(rawNames[0]!, args.slice(1)); }
+        try { return await ctx.callFn(rawNames[0]!, args.slice(1)); }
         catch (err) { last = err; }
       }
       throw last instanceof Error ? last : new Error("retry exhausted");

@@ -11,7 +11,7 @@
     "apps/playground"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "build": "npm run build -w @nori/core && npm run build -w @nori/cli && npm run build -w @nori/mcp && npm run build -w @nori/playground",
@@ -20,6 +20,7 @@
     "bench": "npm run build:core && node benchmarks/run.mjs",
     "playground": "npm run dev -w @nori/playground",
     "nori": "node packages/cli/dist/main.js",
+    "pack:check": "npm pack --dry-run -w @nori/core && npm pack --dry-run -w @nori/cli && npm pack --dry-run -w @nori/mcp",
     "typecheck": "npm run typecheck -w @nori/core && npm run typecheck -w @nori/cli && npm run typecheck -w @nori/mcp && npm run typecheck -w @nori/playground"
   },
   "devDependencies": {

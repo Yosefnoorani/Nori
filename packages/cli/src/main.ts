@@ -45,7 +45,9 @@ Commands:
 
   build <file.nori> [-o out.nrb]
   run <file.nori> [--fn name] [--db path] [--tenant id] [--idempotency-key key]
-  serve <file.nori> [--port 3000] [--db ./nori.db]
+  serve <file.nori> [--port 3000] [--db ./nori.db] [--live-http]
+  journal list --db <path> [--tenant id]
+  journal inspect --db <path> --key <key> --tenant <tenant>
   sim <file.nori>
   view <file.nori>
   bench
@@ -227,9 +229,59 @@ async function main(argv: string[]): Promise<void> {
     const dbFlag = argv.indexOf("--db");
     const dbPath = dbFlag >= 0 ? argv[dbFlag + 1] : "./nori.db";
     if (!dbPath) usage();
-    const handle = await startServer({ file, port, dbPath });
+    const liveHttp = argv.includes("--live-http");
+    const handle = await startServer({ file, port, dbPath, liveHttp });
     console.log(`serving ${file} on http://${handle.host}:${handle.port} db=${handle.dbPath}`);
+    let shuttingDown = false;
+    const shutdown = async (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.error(`received ${signal}, shutting down`);
+      try {
+        await handle.close();
+        process.exit(0);
+      } catch (err) {
+        console.error(err);
+        process.exit(1);
+      }
+    };
+    process.on("SIGINT", () => { void shutdown("SIGINT"); });
+    process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
     return;
+  }
+
+  if (cmd === "journal") {
+    const sub = argv[1];
+    const dbFlag = argv.indexOf("--db");
+    const dbPath = dbFlag >= 0 ? argv[dbFlag + 1] : undefined;
+    if (!dbPath) usage();
+    const store = new SqliteRuntimeHost(resolve(dbPath));
+    try {
+      if (sub === "list") {
+        const tenantFlag = argv.indexOf("--tenant");
+        const tenant = tenantFlag >= 0 ? argv[tenantFlag + 1] : undefined;
+        const rows = store.listJournal(tenant);
+        process.stdout.write(JSON.stringify({ ok: true, runs: rows }, null, 2) + "\n");
+        return;
+      }
+      if (sub === "inspect") {
+        const keyFlag = argv.indexOf("--key");
+        const tenantFlag = argv.indexOf("--tenant");
+        const key = keyFlag >= 0 ? argv[keyFlag + 1] : undefined;
+        const tenant = tenantFlag >= 0 ? argv[tenantFlag + 1] : undefined;
+        if (!key || !tenant) usage();
+        const inspected = store.inspectJournal(tenant, key);
+        if (!inspected) {
+          console.error("journal entry not found");
+          process.exit(1);
+        }
+        process.stdout.write(JSON.stringify({ ok: true, journal: inspected }, null, 2) + "\n");
+        return;
+      }
+      usage();
+    } finally {
+      store.close();
+    }
   }
 
   if (cmd === "sim") {

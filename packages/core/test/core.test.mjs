@@ -914,7 +914,7 @@ test("durable idempotent replay skips duplicate side effects", async () => {
     fn: "notify_charge",
     args: [{ t: "str", v: "cust_9" }],
     host,
-    idempotencyKey: "pay-1",
+    idempotencyKey: "pay-1-notify",
     preferWasm: false,
   });
   assert.equal(posted.ok, true, posted.error);
@@ -931,7 +931,7 @@ test("durable idempotent replay skips duplicate side effects", async () => {
     fn: "notify_charge",
     args: [{ t: "str", v: "cust_9" }],
     host,
-    idempotencyKey: "pay-1",
+    idempotencyKey: "pay-1-notify",
     preferWasm: false,
   });
   assert.equal(second.ok, true, second.error);

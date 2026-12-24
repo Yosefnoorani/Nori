@@ -1,16 +1,23 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  CircuitBreakerRegistry,
   checkSource,
   decodeRuntimeValue,
   encodeRuntimeValue,
   parse,
   runModule,
+  urlHostAllowed,
+  type CircuitBreakerState,
   type DurableJournal,
   type FnNode,
   type HostState,
+  type HttpTransport,
+  type HttpTransportRequest,
+  type IdempotencyRecord,
   type ModuleAst,
   type RuntimeValue,
   type QueryNode,
@@ -19,11 +26,66 @@ import {
 } from "@nori/core";
 
 const COMPLETED_STEP = -1;
+const SCHEMA_VERSION = 2;
 export const MAX_REQUEST_BODY_BYTES = 1_000_000;
+export const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_KEEPALIVE_TIMEOUT_MS = 5_000;
 
 class HttpError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
+  }
+}
+
+function applySqlitePragmas(db: DatabaseSync): void {
+  db.exec("PRAGMA journal_mode = WAL");
+  db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("PRAGMA synchronous = NORMAL");
+  db.exec("PRAGMA foreign_keys = ON");
+}
+
+function schemaVersion(db: DatabaseSync): number {
+  const row = db.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
+  return row?.user_version ?? 0;
+}
+
+function migrateSchema(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS _nori_tables (
+      table_name TEXT NOT NULL,
+      tenant TEXT NOT NULL,
+      row_idx INTEGER NOT NULL,
+      row_json TEXT NOT NULL,
+      PRIMARY KEY (table_name, tenant, row_idx)
+    );
+    CREATE TABLE IF NOT EXISTS _nori_journal (
+      run_key TEXT NOT NULL,
+      step_idx INTEGER NOT NULL,
+      value_json TEXT NOT NULL,
+      PRIMARY KEY (run_key, step_idx)
+    );
+    CREATE TABLE IF NOT EXISTS _nori_idempotency (
+      tenant TEXT NOT NULL,
+      idem_key TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      fn_name TEXT NOT NULL,
+      status TEXT NOT NULL,
+      result_json TEXT,
+      created_at INTEGER NOT NULL,
+      completed_at INTEGER,
+      PRIMARY KEY (tenant, idem_key)
+    );
+    CREATE TABLE IF NOT EXISTS _nori_breakers (
+      breaker_key TEXT PRIMARY KEY,
+      failures INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      opened_at INTEGER NOT NULL,
+      cooldown_ms INTEGER NOT NULL
+    );
+  `);
+  if (schemaVersion(db) < SCHEMA_VERSION) {
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 }
 
@@ -60,26 +122,112 @@ export class SqliteJournal implements DurableJournal {
   setCompleted(runKey: string, value: RuntimeValue): void {
     this.setStep(runKey, COMPLETED_STEP, value);
   }
+
+  getIdempotency(tenant: string, key: string): IdempotencyRecord | null {
+    const row = this.db.prepare(
+      `SELECT fingerprint, fn_name, status, result_json, created_at, completed_at
+       FROM _nori_idempotency WHERE tenant = ? AND idem_key = ?`,
+    ).get(tenant, key) as {
+      fingerprint: string;
+      fn_name: string;
+      status: string;
+      result_json: string | null;
+      created_at: number;
+      completed_at: number | null;
+    } | undefined;
+    if (!row) return null;
+    return {
+      fingerprint: row.fingerprint,
+      fn: row.fn_name,
+      status: row.status === "completed" ? "completed" : "started",
+      result: row.result_json ? decodeRuntimeValue(row.result_json) : null,
+      createdAt: row.created_at,
+      completedAt: row.completed_at,
+    };
+  }
+
+  putIdempotency(tenant: string, key: string, record: IdempotencyRecord): void {
+    this.db.prepare(
+      `INSERT INTO _nori_idempotency
+        (tenant, idem_key, fingerprint, fn_name, status, result_json, created_at, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(tenant, idem_key) DO UPDATE SET
+         fingerprint = excluded.fingerprint,
+         fn_name = excluded.fn_name,
+         status = excluded.status,
+         result_json = excluded.result_json,
+         created_at = excluded.created_at,
+         completed_at = excluded.completed_at`,
+    ).run(
+      tenant,
+      key,
+      record.fingerprint,
+      record.fn,
+      record.status,
+      record.result ? encodeRuntimeValue(record.result) : null,
+      record.createdAt,
+      record.completedAt,
+    );
+  }
+
+  listSteps(runKey: string): Array<{ stepIdx: number; value: RuntimeValue }> {
+    const rows = this.db.prepare(
+      "SELECT step_idx, value_json FROM _nori_journal WHERE run_key = ? ORDER BY step_idx",
+    ).all(runKey) as Array<{ step_idx: number; value_json: string }>;
+    return rows.map((row) => ({ stepIdx: row.step_idx, value: decodeRuntimeValue(row.value_json) }));
+  }
+}
+
+export interface JournalRunSummary {
+  tenant: string;
+  key: string;
+  fn: string;
+  status: string;
+  createdAt: number | null;
+  completedAt: number | null;
+}
+
+export interface JournalInspectResult {
+  tenant: string;
+  key: string;
+  fn: string | null;
+  status: string | null;
+  createdAt: number | null;
+  completedAt: number | null;
+  result: unknown;
+  steps: Array<{ step: number; status: string; value: unknown }>;
 }
 
 export class SqliteRuntimeHost {
   readonly dbPath: string;
   readonly journal: SqliteJournal;
   private readonly db: DatabaseSync;
+  private closed = false;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
     this.db = new DatabaseSync(dbPath);
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS _nori_tables (
-        table_name TEXT NOT NULL,
-        tenant TEXT NOT NULL,
-        row_idx INTEGER NOT NULL,
-        row_json TEXT NOT NULL,
-        PRIMARY KEY (table_name, tenant, row_idx)
-      )
-    `);
+    applySqlitePragmas(this.db);
+    migrateSchema(this.db);
     this.journal = new SqliteJournal(this.db);
+  }
+
+  pragmas(): { journal_mode: string; busy_timeout: number; synchronous: number; user_version: number } {
+    const journal = this.db.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
+    const busy = this.db.prepare("PRAGMA busy_timeout").get() as { timeout: number };
+    const sync = this.db.prepare("PRAGMA synchronous").get() as { synchronous: number };
+    return {
+      journal_mode: String(journal.journal_mode).toLowerCase(),
+      busy_timeout: Number(busy.timeout),
+      synchronous: Number(sync.synchronous),
+      user_version: schemaVersion(this.db),
+    };
+  }
+
+  ping(): boolean {
+    if (this.closed) return false;
+    const row = this.db.prepare("SELECT 1 AS ok").get() as { ok: number } | undefined;
+    return row?.ok === 1;
   }
 
   loadTables(mod: ModuleAst): Record<string, Array<Record<string, RuntimeValue>>> {
@@ -99,8 +247,8 @@ export class SqliteRuntimeHost {
     return tables;
   }
 
-  hostState(mod: ModuleAst, tenant: string): HostState {
-    return {
+  hostState(mod: ModuleAst, tenant: string, extras?: Partial<HostState>): HostState {
+    const host: HostState = {
       tables: this.loadTables(mod),
       logs: [],
       tenant,
@@ -109,23 +257,31 @@ export class SqliteRuntimeHost {
       charges: 0,
       journal: this.journal,
     };
+    if (extras?.breakerRegistry) {
+      host.breakerRegistry = extras.breakerRegistry;
+      host.breakers = extras.breakerRegistry.states;
+    }
+    if (extras?.breakerCooldownMs !== undefined) host.breakerCooldownMs = extras.breakerCooldownMs;
+    if (extras?.httpTransport) host.httpTransport = extras.httpTransport;
+    if (extras?.netHandler) host.netHandler = extras.netHandler;
+    return host;
   }
 
   flush(host: HostState): void {
-    this.db.exec("BEGIN");
+    this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.exec("DELETE FROM _nori_tables");
+      this.db.prepare("DELETE FROM _nori_tables WHERE tenant = ?").run(host.tenant);
       const insert = this.db.prepare(
         "INSERT INTO _nori_tables (table_name, tenant, row_idx, row_json) VALUES (?, ?, ?, ?)",
       );
       for (const [table, rows] of Object.entries(host.tables)) {
-        const counters = new Map<string, number>();
-        rows.forEach((rec) => {
+        let idx = 0;
+        for (const rec of rows) {
           const tenant = rec.tenant?.t === "str" ? rec.tenant.v : host.tenant;
-          const idx = counters.get(tenant) ?? 0;
-          counters.set(tenant, idx + 1);
+          if (tenant !== host.tenant) continue;
           insert.run(table, tenant, idx, encodeRuntimeValue({ t: "record", v: rec }));
-        });
+          idx += 1;
+        }
       }
       this.db.exec("COMMIT");
     } catch (err) {
@@ -134,9 +290,127 @@ export class SqliteRuntimeHost {
     }
   }
 
-  close(): void {
-    this.db.close();
+  loadBreakers(registry: CircuitBreakerRegistry): void {
+    const rows = this.db.prepare(
+      "SELECT breaker_key, failures, status, opened_at, cooldown_ms FROM _nori_breakers",
+    ).all() as Array<{
+      breaker_key: string;
+      failures: number;
+      status: string;
+      opened_at: number;
+      cooldown_ms: number;
+    }>;
+    const snapshot: Record<string, Partial<CircuitBreakerState> & { failures?: number; open?: boolean }> = {};
+    for (const row of rows) {
+      snapshot[row.breaker_key] = {
+        failures: row.failures,
+        status: row.status === "open" || row.status === "half_open" ? row.status : "closed",
+        open: row.status === "open" || row.status === "half_open",
+        openedAt: row.opened_at,
+        cooldownMs: row.cooldown_ms,
+        halfOpenInFlight: false,
+      };
+    }
+    registry.load(snapshot);
   }
+
+  saveBreakers(registry: CircuitBreakerRegistry): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec("DELETE FROM _nori_breakers");
+      const insert = this.db.prepare(
+        "INSERT INTO _nori_breakers (breaker_key, failures, status, opened_at, cooldown_ms) VALUES (?, ?, ?, ?, ?)",
+      );
+      for (const [key, state] of Object.entries(registry.states)) {
+        insert.run(key, state.failures, state.status, state.openedAt, state.cooldownMs);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  listJournal(tenant?: string): JournalRunSummary[] {
+    const rows = tenant
+      ? this.db.prepare(
+        `SELECT tenant, idem_key, fn_name, status, created_at, completed_at
+         FROM _nori_idempotency WHERE tenant = ? ORDER BY created_at, idem_key`,
+      ).all(tenant)
+      : this.db.prepare(
+        `SELECT tenant, idem_key, fn_name, status, created_at, completed_at
+         FROM _nori_idempotency ORDER BY tenant, created_at, idem_key`,
+      ).all();
+    return (rows as Array<{
+      tenant: string;
+      idem_key: string;
+      fn_name: string;
+      status: string;
+      created_at: number;
+      completed_at: number | null;
+    }>).map((row) => ({
+      tenant: row.tenant,
+      key: row.idem_key,
+      fn: row.fn_name,
+      status: row.status,
+      createdAt: row.created_at,
+      completedAt: row.completed_at,
+    }));
+  }
+
+  inspectJournal(tenant: string, key: string): JournalInspectResult | null {
+    const rec = this.journal.getIdempotency(tenant, key);
+    if (!rec) return null;
+    const runKey = `${tenant}:${rec.fn}:${key}`;
+    const steps = this.journal.listSteps(runKey).map((step) => ({
+      step: step.stepIdx,
+      status: step.stepIdx === COMPLETED_STEP ? "completed" : "persisted",
+      value: redactJson(step.value),
+    }));
+    return {
+      tenant,
+      key,
+      fn: rec.fn,
+      status: rec.status,
+      createdAt: rec.createdAt,
+      completedAt: rec.completedAt,
+      result: rec.result ? redactJson(rec.result) : null,
+      steps,
+    };
+  }
+
+  checkpoint(): void {
+    if (this.closed) return;
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+
+  close(): void {
+    if (this.closed) return;
+    try {
+      this.checkpoint();
+    } catch {
+      // Closing still proceeds if the checkpoint cannot run.
+    }
+    this.db.close();
+    this.closed = true;
+  }
+}
+
+export async function liveHttpTransport(req: HttpTransportRequest): Promise<RuntimeValue> {
+  if (!urlHostAllowed(req.url, req.domain)) {
+    throw new Error(`connector '${req.connector}' domain '${req.domain}' rejected URL host`);
+  }
+  const timeoutMs = req.timeoutMs > 0 ? req.timeoutMs : 5000;
+  const res = await fetch(req.url, {
+    method: "POST",
+    headers: { "content-type": "text/plain; charset=utf-8" },
+    body: req.body,
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`http transport status ${res.status}`);
+  return { t: "str", v: text };
 }
 
 export interface ServeOptions {
@@ -144,6 +418,12 @@ export interface ServeOptions {
   port?: number;
   host?: string;
   dbPath?: string;
+  liveHttp?: boolean;
+  httpTransport?: HttpTransport;
+  breakerCooldownMs?: number;
+  headersTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  keepAliveTimeoutMs?: number;
 }
 
 export interface ServeHandle {
@@ -222,8 +502,13 @@ function runtimeToJson(v: RuntimeValue | null): unknown {
   return null;
 }
 
+function redactJson(v: RuntimeValue): unknown {
+  return runtimeToJson(v);
+}
+
 const MAX_HEADER_BYTES = 256;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function headerText(value: string | string[] | undefined): string | null {
   if (value === undefined) return null;
@@ -244,6 +529,13 @@ function validateHeader(name: string, value: string | string[] | undefined, requ
     throw new HttpError(400, `${name} is invalid`);
   }
   return text;
+}
+
+function requestIdOf(req: IncomingMessage): string {
+  const incoming = validateHeader("x-request-id", req.headers["x-request-id"], false);
+  if (!incoming) return randomUUID();
+  if (!REQUEST_ID_RE.test(incoming)) throw new HttpError(400, "x-request-id is invalid");
+  return incoming;
 }
 
 function publicError(err: unknown): string {
@@ -302,12 +594,13 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function send(res: ServerResponse, status: number, body: unknown): void {
+function send(res: ServerResponse, status: number, body: unknown, requestId: string): void {
   const text = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "x-content-type-options": "nosniff",
     "cache-control": "no-store",
+    "x-request-id": requestId,
   });
   res.end(text);
 }
@@ -317,6 +610,22 @@ function moduleMeta(mod: ModuleAst): { fns: string[]; tables: string[] } {
     fns: mod.decls.filter((d): d is FnNode => d.kind === "fn").map((f) => f.name),
     tables: mod.decls.filter((d): d is TableNode => d.kind === "table").map((t) => t.name),
   };
+}
+
+interface HostMetrics {
+  requestsTotal: Record<string, Record<string, number>>;
+  durableReplaysTotal: number;
+  idempotencyConflictsTotal: number;
+  latencyCount: number;
+  latencySumMs: number;
+  latencyMaxMs: number;
+}
+
+function bumpMetric(metrics: HostMetrics, fn: string, status: number): void {
+  const byFn = metrics.requestsTotal[fn] ?? {};
+  const key = String(status);
+  byFn[key] = (byFn[key] ?? 0) + 1;
+  metrics.requestsTotal[fn] = byFn;
 }
 
 export async function startServer(options: ServeOptions): Promise<ServeHandle> {
@@ -334,20 +643,109 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
   const store = new SqliteRuntimeHost(dbPath);
   const bindHost = options.host ?? "127.0.0.1";
   const meta = moduleMeta(ast);
+  const breakers = new CircuitBreakerRegistry(options.breakerCooldownMs ?? 1000);
+  store.loadBreakers(breakers);
+  const transport = options.httpTransport ?? (options.liveHttp ? liveHttpTransport : undefined);
+  const startedAt = Date.now();
+  const metrics: HostMetrics = {
+    requestsTotal: {},
+    durableReplaysTotal: 0,
+    idempotencyConflictsTotal: 0,
+    latencyCount: 0,
+    latencySumMs: 0,
+    latencyMaxMs: 0,
+  };
+  let inFlight = 0;
+  let closing = false;
+  let postChain = Promise.resolve();
+
+  const withStoreLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = postChain.then(fn, fn);
+    postChain = run.then(() => undefined, () => undefined);
+    return run;
+  };
 
   const server = createServer(async (req, res) => {
+    const t0 = Date.now();
+    inFlight += 1;
+    let requestId = "unknown";
+    let metricFn = "unknown";
+    let metricStatus = 500;
     try {
+      requestId = requestIdOf(req);
+      if (closing) {
+        metricStatus = 503;
+        send(res, 503, { ok: false, ready: false, error: "shutting down" }, requestId);
+        return;
+      }
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
       if (req.method === "GET" && url.pathname === "/health") {
-        send(res, 200, { ok: true, module: ast.name, fns: meta.fns, tables: meta.tables, db: dbPath });
+        metricFn = "health";
+        metricStatus = 200;
+        send(res, 200, { ok: true, module: ast.name, fns: meta.fns, tables: meta.tables, db: dbPath }, requestId);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/ready") {
+        metricFn = "ready";
+        let healthy = false;
+        try {
+          healthy = !closing && store.ping();
+        } catch {
+          healthy = false;
+        }
+        metricStatus = healthy ? 200 : 503;
+        send(res, metricStatus, {
+          ready: healthy,
+          module: ast.name,
+          db: dbPath,
+          fns: meta.fns,
+        }, requestId);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/metrics") {
+        metricFn = "metrics";
+        metricStatus = 200;
+        send(res, 200, {
+          requests_total: metrics.requestsTotal,
+          durable_replays_total: metrics.durableReplaysTotal,
+          idempotency_conflicts_total: metrics.idempotencyConflictsTotal,
+          circuit_breakers: breakers.snapshot(),
+          in_flight: inFlight,
+          uptime_ms: Date.now() - startedAt,
+          latency_ms: {
+            avg: metrics.latencyCount ? metrics.latencySumMs / metrics.latencyCount : 0,
+            max: metrics.latencyMaxMs,
+            count: metrics.latencyCount,
+          },
+        }, requestId);
+        return;
+      }
+      const journalMatch = /^\/journal\/([^/]+)$/.exec(url.pathname);
+      if (req.method === "GET" && journalMatch) {
+        metricFn = "journal";
+        const key = decodeURIComponent(journalMatch[1] ?? "");
+        if (!key || CONTROL_CHARS.test(key) || Buffer.byteLength(key, "utf8") > MAX_HEADER_BYTES) {
+          throw new HttpError(400, "journal key is invalid");
+        }
+        const tenant = validateHeader("x-nori-tenant", req.headers["x-nori-tenant"], true)!;
+        const inspected = await withStoreLock(async () => store.inspectJournal(tenant, key));
+        if (!inspected) {
+          metricStatus = 404;
+          send(res, 404, { ok: false, error: "journal entry not found" }, requestId);
+          return;
+        }
+        metricStatus = 200;
+        send(res, 200, { ok: true, journal: inspected }, requestId);
         return;
       }
       const fnMatch = /^\/fn\/([A-Za-z0-9_]+)$/.exec(url.pathname);
       if (req.method === "POST" && fnMatch) {
         const fnName = fnMatch[1]!;
+        metricFn = fnName;
         const fn = ast.decls.find((d): d is FnNode => d.kind === "fn" && d.name === fnName);
         if (!fn) {
-          send(res, 404, { ok: false, value: null, replayed: false, logs: [], error: `unknown function '${fnName}'` });
+          metricStatus = 404;
+          send(res, 404, { ok: false, value: null, replayed: false, logs: [], error: `unknown function '${fnName}'` }, requestId);
           return;
         }
         let body: { args?: unknown[] } = {};
@@ -356,58 +754,103 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
           try {
             body = JSON.parse(raw) as { args?: unknown[] };
           } catch {
-            send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: "invalid JSON body" });
+            metricStatus = 400;
+            send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: "invalid JSON body" }, requestId);
             return;
           }
         }
         if (body === null || typeof body !== "object" || Array.isArray(body)) {
-          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: "JSON body must be an object" });
+          metricStatus = 400;
+          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: "JSON body must be an object" }, requestId);
           return;
         }
         const valueParams = fn.params.filter((p) => !p.cap);
         if (body.args !== undefined && !Array.isArray(body.args)) {
-          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: "args must be an array" });
+          metricStatus = 400;
+          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: "args must be an array" }, requestId);
           return;
         }
         if (valueParams.length > 0 && body.args === undefined) {
-          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: `expected ${valueParams.length} argument(s)` });
+          metricStatus = 400;
+          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: `expected ${valueParams.length} argument(s)` }, requestId);
           return;
         }
         if (body.args && body.args.length !== valueParams.length) {
-          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: `expected ${valueParams.length} argument(s)` });
+          metricStatus = 400;
+          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: `expected ${valueParams.length} argument(s)` }, requestId);
           return;
         }
         const args = (body.args ?? []).map((arg, i) => jsonToRuntime(arg, valueParams[i]?.type ?? { kind: "prim", name: "str", line: 1 }));
         const tenantRequired = fnRequiresTenant(ast, fn);
         const tenant = validateHeader("x-nori-tenant", req.headers["x-nori-tenant"], tenantRequired) ?? "default";
         const idempotencyKey = validateHeader("x-idempotency-key", req.headers["x-idempotency-key"], false);
-        const hostState = store.hostState(ast, tenant);
-        const runOpts: Parameters<typeof runModule>[1] = {
-          fn: fnName,
-          host: hostState,
-          journal: store.journal,
-          tenant,
-          preferWasm: false,
-        };
-        if (body.args) runOpts.args = args;
-        if (idempotencyKey) runOpts.idempotencyKey = idempotencyKey;
-        const result = await runModule(ast, runOpts);
-        store.flush(result.host);
-        send(res, result.ok ? 200 : 500, {
-          ok: result.ok,
-          value: runtimeToJson(result.value),
-          replayed: result.replayed ?? false,
-          logs: result.logs.map((line) => (line.includes("\"t\":\"secret\"") ? "[secret]" : line)),
-          error: result.error ? publicError(result.error) : result.error,
+        const outcome = await withStoreLock(async () => {
+          const extras: Partial<HostState> = { breakerRegistry: breakers };
+          if (options.breakerCooldownMs !== undefined) extras.breakerCooldownMs = options.breakerCooldownMs;
+          if (transport) extras.httpTransport = transport;
+          const hostState = store.hostState(ast, tenant, extras);
+          const runOpts: Parameters<typeof runModule>[1] = {
+            fn: fnName,
+            host: hostState,
+            journal: store.journal,
+            tenant,
+            preferWasm: false,
+          };
+          if (body.args) runOpts.args = args;
+          if (idempotencyKey) runOpts.idempotencyKey = idempotencyKey;
+          if (transport) runOpts.httpTransport = transport;
+          const result = await runModule(ast, runOpts);
+          if (!result.conflict) store.flush(result.host);
+          store.saveBreakers(breakers);
+          return result;
         });
+        if (outcome.conflict) {
+          metrics.idempotencyConflictsTotal += 1;
+          metricStatus = 409;
+          send(res, 409, {
+            ok: false,
+            value: null,
+            replayed: false,
+            logs: [],
+            error: "IDEMPOTENCY_CONFLICT",
+          }, requestId);
+          return;
+        }
+        if (outcome.replayed) metrics.durableReplaysTotal += 1;
+        metricStatus = outcome.ok ? 200 : 500;
+        send(res, metricStatus, {
+          ok: outcome.ok,
+          value: runtimeToJson(outcome.value),
+          replayed: outcome.replayed ?? false,
+          logs: outcome.logs.map((line) => (line.includes("\"t\":\"secret\"") ? "[secret]" : line)),
+          error: outcome.error ? publicError(outcome.error) : outcome.error,
+        }, requestId);
         return;
       }
-      send(res, 404, { ok: false, error: "not found" });
+      metricStatus = 404;
+      send(res, 404, { ok: false, error: "not found" }, requestId);
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
-      send(res, status, { ok: false, value: null, replayed: false, logs: [], error: publicError(err) });
+      metricStatus = status;
+      try {
+        send(res, status, { ok: false, value: null, replayed: false, logs: [], error: publicError(err) }, requestId);
+      } catch {
+        // Response may already be closed by a client abort.
+      }
+    } finally {
+      const elapsed = Date.now() - t0;
+      metrics.latencyCount += 1;
+      metrics.latencySumMs += elapsed;
+      if (elapsed > metrics.latencyMaxMs) metrics.latencyMaxMs = elapsed;
+      bumpMetric(metrics, metricFn, metricStatus);
+      inFlight -= 1;
     }
   });
+
+  server.headersTimeout = options.headersTimeoutMs ?? DEFAULT_HEADERS_TIMEOUT_MS;
+  server.requestTimeout = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  server.keepAliveTimeout = options.keepAliveTimeoutMs ?? DEFAULT_KEEPALIVE_TIMEOUT_MS;
+  server.timeout = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
   await new Promise<void>((resolveListen, reject) => {
     server.once("error", reject);
@@ -416,17 +859,30 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
   const addr = server.address();
   const port = typeof addr === "object" && addr ? addr.port : (options.port ?? 3000);
 
+  const close = async (): Promise<void> => {
+    if (closing) return;
+    closing = true;
+    server.closeIdleConnections();
+    await new Promise<void>((resolveClose, reject) => {
+      server.close((err) => {
+        if (err) reject(err);
+        else resolveClose();
+      });
+    });
+    const drainUntil = Date.now() + 10_000;
+    while (inFlight > 0 && Date.now() < drainUntil) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    if (inFlight > 0) server.closeAllConnections();
+    store.saveBreakers(breakers);
+    store.close();
+  };
+
   return {
     server,
     port,
     host: bindHost,
     dbPath,
-    close: () => new Promise((resolveClose, reject) => {
-      server.close((err) => {
-        store.close();
-        if (err) reject(err);
-        else resolveClose();
-      });
-    }),
+    close,
   };
 }
