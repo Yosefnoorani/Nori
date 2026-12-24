@@ -26,7 +26,7 @@ export interface CompileResult {
 }
 
 export function createCache(): CompileCache {
-  return { functions: new Map() };
+  return { functions: new Map(), verifyFunctions: new Map() };
 }
 
 export function compileSource(source: string, cache?: CompileCache): CompileResult {
@@ -61,12 +61,57 @@ export function compileSource(source: string, cache?: CompileCache): CompileResu
   }
 }
 
+function fnSpan(lines: string[], fnLine: number): { start: number; end: number; text: string } {
+  let from = fnLine - 1;
+  while (from > 0 && lines[from - 1]!.trim().startsWith("@")) from--;
+  let depth = 0;
+  let to = from;
+  for (let i = from; i < lines.length; i++) {
+    const l = lines[i]!;
+    for (let c = 0; c < l.length; c++) {
+      const ch = l.charCodeAt(c);
+      if (ch === 123) depth++;
+      if (ch === 125) depth--;
+    }
+    to = i;
+    if (depth === 0 && l.includes("}")) break;
+  }
+  return { start: from + 1, end: to + 1, text: lines.slice(from, to + 1).join("\n") };
+}
+
+function parseIncremental(source: string, cache: CompileCache | undefined) {
+  if (!cache?.lastResult?.ast || cache.lastSource === undefined) return null;
+  const prev = cache.lastResult.ast;
+  const oldLines = cache.lastSource.split(/\n/);
+  const newLines = source.split(/\n/);
+  if (oldLines.length !== newLines.length) return null;
+  let first = 0;
+  while (first < oldLines.length && oldLines[first] === newLines[first]) first++;
+  if (first === oldLines.length) return { ast: { ...prev, source }, diagnostics: [] };
+  let last = oldLines.length - 1;
+  while (last >= 0 && oldLines[last] === newLines[last]) last--;
+  const changedFns = prev.decls.filter((d): d is FnNode => {
+    if (d.kind !== "fn") return false;
+    const span = fnSpan(oldLines, d.line);
+    return !(last + 1 < span.start || first + 1 > span.end);
+  });
+  if (changedFns.length !== 1) return null;
+  const target = changedFns[0]!;
+  const extracted = fnSpan(newLines, target.line);
+  const padded = `${"\n".repeat(Math.max(extracted.start - 1, 0))}${extracted.text}`;
+  const parsed = parse(padded);
+  const fn = parsed.ast?.decls.find((d): d is FnNode => d.kind === "fn");
+  if (!parsed.ast || parsed.diagnostics.length || !fn || fn.line !== target.line) return null;
+  const decls = prev.decls.map((d) => (d.kind === "fn" && d.name === target.name && d.line === target.line ? fn : d));
+  return { ast: { ...prev, decls, source }, diagnostics: [] };
+}
+
 function compileSourceInner(source: string, cache: CompileCache | undefined, t0: number): CompileResult {
   if (cache?.lastSource === source && cache.lastResult) {
     const reused = [...cache.functions.keys()];
     return { ...cache.lastResult, reused, rebuilt: [], elapsedMs: nowMs() - t0 };
   }
-  const parsed = parse(source);
+  const parsed = parseIncremental(source, cache) ?? parse(source);
   if (!parsed.ast || parsed.diagnostics.length) {
     return {
       ok: false,
@@ -80,7 +125,7 @@ function compileSourceInner(source: string, cache: CompileCache | undefined, t0:
       elapsedMs: nowMs() - t0,
     };
   }
-  const verified = verifyModule(parsed.ast);
+  const verified = verifyModule(parsed.ast, cache);
   const check = { ...verified, diagnostics: attachFixes(source, verified.diagnostics) };
   const previous = new Map<string, string>();
   if (cache) {
@@ -101,6 +146,12 @@ function compileSourceInner(source: string, cache: CompileCache | undefined, t0:
     const live = new Set(parsed.ast.decls.filter((d) => d.kind === "fn").map((d) => d.name));
     for (const name of [...cache.functions.keys()]) {
       if (!live.has(name)) cache.functions.delete(name);
+    }
+    if (cache.verifyFunctions) {
+      for (const key of [...cache.verifyFunctions.keys()]) {
+        const name = key.split("\0")[0]!;
+        if (!live.has(name)) cache.verifyFunctions.delete(key);
+      }
     }
   }
 
@@ -148,4 +199,5 @@ function nowMs(): number {
 
 export { checkSource, decodeNrb, encodeNrb };
 export type { FnNode };
-export type { FunctionCacheEntry, FunctionBinaryCache } from "./compile-cache.js";
+export type { FunctionCacheEntry, FunctionBinaryCache, VerifyFnCacheEntry } from "./compile-cache.js";
+export { moduleInterfaceFingerprint, moduleInterfaceSerial } from "./verifier.js";

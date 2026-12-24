@@ -164,6 +164,21 @@ class Code {
   globalGet(i: number) { this.u8(0x23); this.uleb(i); }
   globalSet(i: number) { this.u8(0x24); this.uleb(i); }
   call(i: number) { this.u8(0x10); this.uleb(i); }
+  block() { this.u8(0x02); this.u8(0x40); }
+  loop() { this.u8(0x03); this.u8(0x40); }
+  ifVoid() { this.u8(0x04); this.u8(0x40); }
+  else() { this.u8(0x05); }
+  end() { this.u8(0x0b); }
+  br(depth: number) { this.u8(0x0c); this.uleb(depth); }
+  brIf(depth: number) { this.u8(0x0d); this.uleb(depth); }
+  brTable(labels: number[], fallback: number) {
+    this.u8(0x0e);
+    this.uleb(labels.length);
+    for (const label of labels) this.uleb(label);
+    this.uleb(fallback);
+  }
+  ret() { this.u8(0x0f); }
+  unreachable() { this.u8(0x00); }
   i32Const(v: number) { this.u8(0x41); this.bytes(encodeSleb128(v)); }
   i64Const(v: bigint) {
     this.u8(0x42);
@@ -180,11 +195,13 @@ class Code {
     }
     this.bytes(Uint8Array.from(out));
   }
+  private readonly f64Scratch = new ArrayBuffer(8);
+  private readonly f64View = new DataView(this.f64Scratch);
+  private readonly f64Bytes = new Uint8Array(this.f64Scratch);
   f64Const(v: number) {
     this.u8(0x44);
-    const tmp = new ArrayBuffer(8);
-    new DataView(tmp).setFloat64(0, v, true);
-    this.bytes(new Uint8Array(tmp));
+    this.f64View.setFloat64(0, v, true);
+    this.bytes(this.f64Bytes);
   }
   finish(): Uint8Array { return this.w.finish(); }
 }
@@ -397,6 +414,18 @@ function inferAssignType(
   return "f64";
 }
 
+function fnHasCfg(fn: FnNode): boolean {
+  return fn.body.some((ins) => ins.kind === "label" || ins.kind === "br" || ins.kind === "br_if" || (ins.kind === "assign" && ins.op === "phi"));
+}
+
+function fnHasCall(fn: FnNode): boolean {
+  return fn.body.some((ins) => ins.kind === "assign" && ins.op === "call");
+}
+
+function wasmIndexKey(ordered: FnNode[]): string {
+  return ordered.map((fn) => fn.name).join("\0");
+}
+
 function compileFn(fn: FnNode, exp: WasmExport, ctx: CompileCtx): Uint8Array {
   const code = new Code();
   const locals: Locals = {
@@ -441,16 +470,18 @@ function compileFn(fn: FnNode, exp: WasmExport, ctx: CompileCtx): Uint8Array {
     }
   }
 
-  const pcLocal = locals.next++;
-  locals.extra.push("i32");
-  const accLocal = locals.next++;
-  locals.extra.push("f64");
-  const idxLocal = locals.next++;
-  locals.extra.push("i32");
+  const cfg = fnHasCfg(fn);
+  const hasFold = fn.body.some((ins) => ins.kind === "assign" && ins.op === "fold.add.f64");
+  const pcLocal = cfg ? locals.next++ : -1;
+  if (cfg) locals.extra.push("i32");
+  const accLocal = hasFold ? locals.next++ : -1;
+  if (hasFold) locals.extra.push("f64");
+  const idxLocal = hasFold ? locals.next++ : -1;
+  if (hasFold) locals.extra.push("i32");
   const resultLocal = locals.next++;
   locals.extra.push(exp.result ?? "f64");
-  const fuelLocal = locals.next++;
-  locals.extra.push("i32");
+  const fuelLocal = cfg ? locals.next++ : -1;
+  if (cfg) locals.extra.push("i32");
 
   const groups: Array<{ count: number; ty: number }> = [];
   for (const ty of locals.extra) {
@@ -470,160 +501,200 @@ function compileFn(fn: FnNode, exp: WasmExport, ctx: CompileCtx): Uint8Array {
   fn.body.forEach((ins, i) => { if (ins.kind === "label") labels.set(ins.name, i); });
   const phis = phiGroups(fn);
 
-  if (fn.body[0]?.kind === "label") emitPhiCopies(code, fn, locals, exp, phis, 0, "entry");
-
-  code.i32Const(0);
-  code.localSet(pcLocal);
-  code.i32Const(WASM_FUEL);
-  code.localSet(fuelLocal);
-  code.u8(0x02); code.u8(0x40);
-  code.u8(0x03); code.u8(0x40);
-  code.localGet(fuelLocal);
-  code.u8(0x45);
-  code.u8(0x04); code.u8(0x40);
-  code.u8(0x00);
-  code.u8(0x0b);
-  code.localGet(fuelLocal);
-  code.i32Const(1);
-  code.u8(0x6b);
-  code.localSet(fuelLocal);
-
-  const emitPcEq = (pc: number) => {
-    code.localGet(pcLocal);
-    code.i32Const(pc);
-    code.u8(0x46);
-    code.u8(0x04); code.u8(0x40);
-  };
-
-  const setPc = (pc: number) => {
-    code.i32Const(pc);
-    code.localSet(pcLocal);
-  };
-
-  const fallthrough = (pc: number) => {
-    const next = pc + 1;
-    if (fn.body[next]?.kind === "label") emitPhiCopies(code, fn, locals, exp, phis, next, pc);
-    setPc(next);
-  };
-
-  const jump = (pc: number, target: number) => {
-    if (fn.body[target]?.kind === "label") emitPhiCopies(code, fn, locals, exp, phis, target, pc);
-    setPc(target);
-  };
-
-  fn.body.forEach((ins: Instr, pc) => {
-    emitPcEq(pc);
-    if (ins.kind === "assign") {
-      if (ins.op === "phi") {
-        fallthrough(pc);
-      } else if (ins.op === "fold.add.f64") {
-        code.f64Const(0);
-        code.localSet(accLocal);
-        code.i32Const(0);
-        code.localSet(idxLocal);
-        code.u8(0x02); code.u8(0x40);
-        code.u8(0x03); code.u8(0x40);
-        code.localGet(idxLocal);
-        code.localGet(1);
-        code.u8(0x4f);
-        code.u8(0x0d); code.uleb(1);
-        code.localGet(0);
-        code.localGet(idxLocal);
-        code.i32Const(8);
-        code.u8(0x6c);
-        code.u8(0x6a);
-        code.u8(0x2b); code.uleb(3); code.uleb(0);
-        code.localGet(accLocal);
-        code.u8(0xa0);
-        code.localSet(accLocal);
-        code.localGet(idxLocal);
-        code.i32Const(1);
-        code.u8(0x6a);
-        code.localSet(idxLocal);
-        code.u8(0x0c); code.uleb(0);
-        code.u8(0x0b);
-        code.u8(0x0b);
-        code.localGet(accLocal);
-        code.localSet(locals.ssaIndex.get(ins.dest)!);
-        fallthrough(pc);
-      } else if (ins.op === "call") {
-        const callee = ins.args[0]?.kind === "name" ? ins.args[0].name : "";
-        const idx = ctx.funcIndex.get(callee);
-        if (idx === undefined) throw new Error(`wasm: missing callee ${callee}`);
-        for (const arg of ins.args.slice(1)) emitOperand(code, arg, fn, locals, exp);
-        code.call(idx);
-        code.localSet(locals.ssaIndex.get(ins.dest)!);
-        fallthrough(pc);
-      } else {
-        const a = ins.args[0];
-        const b = ins.args[1];
-        if (a) emitOperand(code, a, fn, locals, exp);
-        if (b) emitOperand(code, b, fn, locals, exp);
-        switch (ins.op) {
-          case "add.f64": code.u8(0xa0); break;
-          case "sub.f64": code.u8(0xa1); break;
-          case "mul.f64": code.u8(0xa2); break;
-          case "div.f64": code.u8(0xa3); break;
-          case "lt.f64": code.u8(0x63); break;
-          case "gt.f64": code.u8(0x64); break;
-          case "add.i64": code.u8(0x7c); break;
-          case "sub.i64": code.u8(0x7d); break;
-          case "mul.i64": code.u8(0x7e); break;
-          case "div.i64": code.u8(0x7f); break;
-          case "rem.i64": code.u8(0x81); break;
-          case "lt.i64": code.u8(0x53); break;
-          case "gt.i64": code.u8(0x55); break;
-          case "eq.i64": code.u8(0x51); break;
-          default: throw new Error(`wasm: unsupported op ${ins.op}`);
-        }
-        code.localSet(locals.ssaIndex.get(ins.dest)!);
-        fallthrough(pc);
-      }
-    } else if (ins.kind === "label") {
-      fallthrough(pc);
-    } else if (ins.kind === "br") {
-      const target = labels.get(ins.target);
-      if (target === undefined) throw new Error(`wasm: missing label ${ins.target}`);
-      jump(pc, target);
-    } else if (ins.kind === "br_if") {
-      emitOperand(code, ins.cond, fn, locals, exp);
-      const target = labels.get(ins.target);
-      if (target === undefined) throw new Error(`wasm: missing label ${ins.target}`);
-      code.u8(0x04); code.u8(0x40);
-      jump(pc, target);
-      code.u8(0x05);
-      fallthrough(pc);
-      code.u8(0x0b);
-    } else if (ins.kind === "ret") {
-      if (ins.value) {
-        emitOperand(code, ins.value, fn, locals, exp);
-        code.localSet(resultLocal);
-      }
-      for (const c of fn.contracts) {
-        if (c.kind === "post") emitContractCheck(code, fn, c.expr, locals, exp, resultLocal);
-      }
-      emitDepthLeave(code);
-      if (exp.result) code.localGet(resultLocal);
-      code.u8(0x0f);
+  const emitRet = (ins: Extract<Instr, { kind: "ret" }>) => {
+    if (ins.value) {
+      emitOperand(code, ins.value, fn, locals, exp);
+      code.localSet(resultLocal);
     }
-    code.u8(0x0b);
-  });
+    for (const c of fn.contracts) {
+      if (c.kind === "post") emitContractCheck(code, fn, c.expr, locals, exp, resultLocal);
+    }
+    emitDepthLeave(code);
+    if (exp.result) code.localGet(resultLocal);
+    code.ret();
+  };
 
-  code.localGet(pcLocal);
-  code.i32Const(fn.body.length);
-  code.u8(0x4f);
-  code.u8(0x0d); code.uleb(1);
-  code.u8(0x0c); code.uleb(0);
-  code.u8(0x0b);
-  code.u8(0x0b);
+  const emitAssign = (ins: Extract<Instr, { kind: "assign" }>) => {
+    if (ins.op === "phi") return;
+    if (ins.op === "fold.add.f64") {
+      code.f64Const(0);
+      code.localSet(accLocal);
+      code.i32Const(0);
+      code.localSet(idxLocal);
+      code.block();
+      code.loop();
+      code.localGet(idxLocal);
+      code.localGet(1);
+      code.u8(0x4f);
+      code.brIf(1);
+      code.localGet(0);
+      code.localGet(idxLocal);
+      code.i32Const(8);
+      code.u8(0x6c);
+      code.u8(0x6a);
+      code.u8(0x2b); code.uleb(3); code.uleb(0);
+      code.localGet(accLocal);
+      code.u8(0xa0);
+      code.localSet(accLocal);
+      code.localGet(idxLocal);
+      code.i32Const(1);
+      code.u8(0x6a);
+      code.localSet(idxLocal);
+      code.br(0);
+      code.end();
+      code.end();
+      code.localGet(accLocal);
+      code.localSet(locals.ssaIndex.get(ins.dest)!);
+      return;
+    }
+    if (ins.op === "call") {
+      const callee = ins.args[0]?.kind === "name" ? ins.args[0].name : "";
+      const idx = ctx.funcIndex.get(callee);
+      if (idx === undefined) throw new Error(`wasm: missing callee ${callee}`);
+      for (const arg of ins.args.slice(1)) emitOperand(code, arg, fn, locals, exp);
+      code.call(idx);
+      code.localSet(locals.ssaIndex.get(ins.dest)!);
+      return;
+    }
+    const a = ins.args[0];
+    const b = ins.args[1];
+    if (a) emitOperand(code, a, fn, locals, exp);
+    if (b) emitOperand(code, b, fn, locals, exp);
+    switch (ins.op) {
+      case "add.f64": code.u8(0xa0); break;
+      case "sub.f64": code.u8(0xa1); break;
+      case "mul.f64": code.u8(0xa2); break;
+      case "div.f64": code.u8(0xa3); break;
+      case "lt.f64": code.u8(0x63); break;
+      case "gt.f64": code.u8(0x64); break;
+      case "add.i64": code.u8(0x7c); break;
+      case "sub.i64": code.u8(0x7d); break;
+      case "mul.i64": code.u8(0x7e); break;
+      case "div.i64": code.u8(0x7f); break;
+      case "rem.i64": code.u8(0x81); break;
+      case "lt.i64": code.u8(0x53); break;
+      case "gt.i64": code.u8(0x55); break;
+      case "eq.i64": code.u8(0x51); break;
+      default: throw new Error(`wasm: unsupported op ${ins.op}`);
+    }
+    code.localSet(locals.ssaIndex.get(ins.dest)!);
+  };
 
-  emitDepthLeave(code);
-  if (exp.result) {
-    if (exp.result === "f64") code.f64Const(0);
-    else if (exp.result === "i64") code.i64Const(0n);
-    else code.i32Const(0);
+  const emitDefaultReturn = () => {
+    emitDepthLeave(code);
+    if (exp.result) {
+      if (exp.result === "f64") code.f64Const(0);
+      else if (exp.result === "i64") code.i64Const(0n);
+      else code.i32Const(0);
+    }
+    code.end();
+  };
+
+  if (!cfg) {
+    for (const ins of fn.body) {
+      if (ins.kind === "assign") emitAssign(ins);
+      else if (ins.kind === "ret") emitRet(ins);
+    }
+    emitDefaultReturn();
+  } else {
+    if (fn.body[0]?.kind === "label") emitPhiCopies(code, fn, locals, exp, phis, 0, "entry");
+
+    const setPc = (pc: number) => {
+      code.i32Const(pc);
+      code.localSet(pcLocal);
+    };
+
+    const chargeBackEdge = (from: number, target: number) => {
+      if (target > from) return;
+      code.localGet(fuelLocal);
+      code.u8(0x45);
+      code.ifVoid();
+      code.unreachable();
+      code.end();
+      code.localGet(fuelLocal);
+      code.i32Const(1);
+      code.u8(0x6b);
+      code.localSet(fuelLocal);
+    };
+
+    const n = fn.body.length;
+    const dispatchDepth = (pc: number) => n - pc;
+
+    const continueDispatch = (pc: number) => {
+      code.br(dispatchDepth(pc));
+    };
+
+    const fallthroughSet = (pc: number) => {
+      const next = pc + 1;
+      if (fn.body[next]?.kind === "label") emitPhiCopies(code, fn, locals, exp, phis, next, pc);
+      setPc(next);
+    };
+
+    const jumpSet = (pc: number, target: number) => {
+      chargeBackEdge(pc, target);
+      if (fn.body[target]?.kind === "label") emitPhiCopies(code, fn, locals, exp, phis, target, pc);
+      setPc(target);
+    };
+
+    const fallthrough = (pc: number) => {
+      fallthroughSet(pc);
+      continueDispatch(pc);
+    };
+
+    const jump = (pc: number, target: number) => {
+      jumpSet(pc, target);
+      continueDispatch(pc);
+    };
+
+    code.i32Const(0);
+    code.localSet(pcLocal);
+    code.i32Const(WASM_FUEL);
+    code.localSet(fuelLocal);
+    code.block();
+    code.loop();
+    code.block();
+    for (let i = n - 1; i >= 0; i--) code.block();
+    code.localGet(pcLocal);
+    const table = Array.from({ length: n }, (_, i) => i);
+    code.brTable(table, n);
+    code.end();
+
+    fn.body.forEach((ins: Instr, pc) => {
+      if (ins.kind === "assign") {
+        emitAssign(ins);
+        fallthrough(pc);
+      } else if (ins.kind === "label") {
+        fallthrough(pc);
+      } else if (ins.kind === "br") {
+        const target = labels.get(ins.target);
+        if (target === undefined) throw new Error(`wasm: missing label ${ins.target}`);
+        jump(pc, target);
+      } else if (ins.kind === "br_if") {
+        emitOperand(code, ins.cond, fn, locals, exp);
+        const target = labels.get(ins.target);
+        if (target === undefined) throw new Error(`wasm: missing label ${ins.target}`);
+        code.ifVoid();
+        jumpSet(pc, target);
+        code.else();
+        fallthroughSet(pc);
+        code.end();
+        continueDispatch(pc);
+      } else if (ins.kind === "ret") {
+        emitRet(ins);
+      }
+      code.end();
+    });
+
+    code.localGet(pcLocal);
+    code.i32Const(n);
+    code.u8(0x4f);
+    code.brIf(1);
+    code.br(0);
+    code.end();
+    code.end();
+
+    emitDefaultReturn();
   }
-  code.u8(0x0b);
 
   const body = code.finish();
   const lw = new ByteWriter();
@@ -647,15 +718,17 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
   const compiled: Array<{ fn: FnNode; exp: WasmExport; code: Uint8Array }> = [];
   const ordered = fns.filter((fn) => eligible.has(fn.name));
   const funcIndex = new Map(ordered.map((fn, i) => [fn.name, i]));
-  const moduleHasCalls = fns.some((fn) => fn.body.some((ins) => ins.kind === "assign" && ins.op === "call"));
+  const indexKey = wasmIndexKey(ordered);
   const ctx: CompileCtx = { funcIndex, exports: eligible };
 
   for (const fn of ordered) {
     const exp = eligible.get(fn.name)!;
     const prev = cache?.functions.get(fn.name);
-    const primed = Boolean(prev && prev.nrbPayload.length > 0);
-    const sourceHash = cache ? (primed ? prev!.hash : sha256Hex(fn.source)) : "";
-    if (!moduleHasCalls && prev?.wasmReady && prev.hash === sourceHash && prev.wasmExport && prev.wasmCode) {
+    const sourceHash = cache
+      ? (prev?.source === fn.source && prev.hash ? prev.hash : sha256Hex(fn.source))
+      : "";
+    const indexOk = !fnHasCall(fn) || prev?.wasmIndexKey === indexKey;
+    if (prev?.wasmReady && prev.hash === sourceHash && prev.wasmExport && prev.wasmCode && indexOk) {
       compiled.push({ fn, exp: prev.wasmExport, code: prev.wasmCode });
       continue;
     }
@@ -664,19 +737,25 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
       const entry = cache.functions.get(fn.name);
       if (entry) {
         entry.hash = sourceHash;
+        entry.source = fn.source;
         entry.wasmReady = true;
         entry.wasmCode = code;
         entry.wasmExport = exp;
+        entry.wasmIndexKey = indexKey;
+        entry.wasmSkipReason = null;
       } else {
         cache.functions.set(fn.name, {
           hash: sourceHash,
           line: fn.line,
+          source: fn.source,
           nrbPayload: new Uint8Array(),
           nrbHashBytes: new Uint8Array(),
           nrbHashHex: "",
           wasmReady: true,
           wasmCode: code,
           wasmExport: exp,
+          wasmIndexKey: indexKey,
+          wasmSkipReason: null,
         });
       }
     }
@@ -686,113 +765,149 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
   for (const fn of fns) {
     if (eligible.has(fn.name) || !cache) continue;
     const prev = cache.functions.get(fn.name);
-    const sourceHash = prev?.nrbPayload.length ? prev.hash : sha256Hex(fn.source);
+    const sourceHash = prev?.source === fn.source && prev.hash ? prev.hash : sha256Hex(fn.source);
+    const reason = skipped[fn.name] ?? "not Wasm-eligible";
     if (prev) {
       prev.wasmReady = true;
       prev.wasmCode = null;
       prev.wasmExport = null;
+      prev.wasmSkipReason = reason;
+      prev.source = fn.source;
+      prev.hash = sourceHash;
     } else {
       cache.functions.set(fn.name, {
         hash: sourceHash,
         line: fn.line,
+        source: fn.source,
         nrbPayload: new Uint8Array(),
         nrbHashBytes: new Uint8Array(),
         nrbHashHex: "",
         wasmReady: true,
         wasmCode: null,
         wasmExport: null,
+        wasmSkipReason: reason,
       });
     }
   }
 
-  const types = compiled.map((c) => functype(
-    c.exp.params.map((p) => VT[p]),
-    c.exp.result ? [VT[c.exp.result]] : [],
-  ));
-  const typeKeys: string[] = [];
-  const typeIndex: number[] = [];
-  const uniqueTypes: Uint8Array[] = [];
-  for (const t of types) {
-    const key = [...t].join(",");
-    let idx = typeKeys.indexOf(key);
-    if (idx < 0) {
-      idx = uniqueTypes.length;
-      uniqueTypes.push(t);
-      typeKeys.push(key);
-    }
-    typeIndex.push(idx);
+  if (cache) {
+    cache.wasmIndexKey = indexKey;
+    cache.wasmSkipped = { ...skipped };
+    cache.wasmSkipKey = `${indexKey}|${fns.map((fn) => cache.functions.get(fn.name)?.hash ?? "").join(",")}`;
   }
 
-  const typeSec = section(1, vec(uniqueTypes));
-  const funcSec = section(3, (() => {
-    const w = new ByteWriter();
-    w.uleb(compiled.length);
-    for (const i of typeIndex) w.uleb(i);
-    return w.finish();
-  })());
-  const memSec = section(5, (() => {
-    const w = new ByteWriter();
-    w.uleb(1);
-    w.u8(0x00);
-    w.uleb(1);
-    return w.finish();
-  })());
-  const globSec = section(6, (() => {
-    const w = new ByteWriter();
-    w.uleb(1);
-    w.u8(0x7f);
-    w.u8(0x01);
-    w.u8(0x41);
-    w.u8(0x00);
-    w.u8(0x0b);
-    return w.finish();
-  })());
-  const exportItems: Uint8Array[] = [];
-  compiled.forEach((c, i) => {
-    const w = new ByteWriter();
-    w.bytes(nameBytes(c.exp.name));
-    w.u8(0x00);
-    w.uleb(i);
-    exportItems.push(w.finish());
-  });
-  {
-    const w = new ByteWriter();
-    w.bytes(nameBytes("memory"));
-    w.u8(0x02);
-    w.uleb(0);
-    exportItems.push(w.finish());
+  const prefixKey = compiled.map((c) => `${c.exp.name}:${c.exp.kind}:${c.exp.params.join(",")}:${c.exp.result ?? ""}`).join("|");
+  let prefix = cache?.wasmPrefixKey === prefixKey ? cache.wasmPrefix : undefined;
+  if (!prefix) {
+    const types = compiled.map((c) => functype(
+      c.exp.params.map((p) => VT[p]),
+      c.exp.result ? [VT[c.exp.result]] : [],
+    ));
+    const typeKeys: string[] = [];
+    const typeIndex: number[] = [];
+    const uniqueTypes: Uint8Array[] = [];
+    for (const t of types) {
+      const key = [...t].join(",");
+      let idx = typeKeys.indexOf(key);
+      if (idx < 0) {
+        idx = uniqueTypes.length;
+        uniqueTypes.push(t);
+        typeKeys.push(key);
+      }
+      typeIndex.push(idx);
+    }
+
+    const typeSec = section(1, vec(uniqueTypes));
+    const funcSec = section(3, (() => {
+      const w = new ByteWriter();
+      w.uleb(compiled.length);
+      for (const i of typeIndex) w.uleb(i);
+      return w.finish();
+    })());
+    const memSec = section(5, (() => {
+      const w = new ByteWriter();
+      w.uleb(1);
+      w.u8(0x00);
+      w.uleb(1);
+      return w.finish();
+    })());
+    const globSec = section(6, (() => {
+      const w = new ByteWriter();
+      w.uleb(1);
+      w.u8(0x7f);
+      w.u8(0x01);
+      w.u8(0x41);
+      w.u8(0x00);
+      w.u8(0x0b);
+      return w.finish();
+    })());
+    const exportItems: Uint8Array[] = [];
+    compiled.forEach((c, i) => {
+      const w = new ByteWriter();
+      w.bytes(nameBytes(c.exp.name));
+      w.u8(0x00);
+      w.uleb(i);
+      exportItems.push(w.finish());
+    });
+    {
+      const w = new ByteWriter();
+      w.bytes(nameBytes("memory"));
+      w.u8(0x02);
+      w.uleb(0);
+      exportItems.push(w.finish());
+    }
+    const expSec = section(7, vec(exportItems));
+    const prefixWriter = new ByteWriter();
+    prefixWriter.bytes(WASM_MAGIC);
+    if (compiled.length > 0) {
+      prefixWriter.bytes(typeSec);
+      prefixWriter.bytes(funcSec);
+      prefixWriter.bytes(memSec);
+      prefixWriter.bytes(globSec);
+      prefixWriter.bytes(expSec);
+    } else {
+      const emptyType = section(1, vec([]));
+      prefixWriter.bytes(emptyType);
+      prefixWriter.bytes(memSec);
+      prefixWriter.bytes(globSec);
+      const w = new ByteWriter();
+      w.bytes(nameBytes("memory"));
+      w.u8(0x02);
+      w.uleb(0);
+      prefixWriter.bytes(section(7, vec([w.finish()])));
+    }
+    prefix = prefixWriter.finish();
+    if (cache) {
+      cache.wasmPrefix = prefix;
+      cache.wasmPrefixKey = prefixKey;
+    }
   }
-  const expSec = section(7, vec(exportItems));
-  const codeSec = section(10, vec(compiled.map((c) => c.code)));
 
   const out = new ByteWriter();
-  out.bytes(WASM_MAGIC);
-  if (compiled.length > 0) {
-    out.bytes(typeSec);
-    out.bytes(funcSec);
-    out.bytes(memSec);
-    out.bytes(globSec);
-    out.bytes(expSec);
-    out.bytes(codeSec);
-  } else {
-    const emptyType = section(1, vec([]));
-    out.bytes(emptyType);
-    out.bytes(memSec);
-    out.bytes(globSec);
-    const w = new ByteWriter();
-    w.bytes(nameBytes("memory"));
-    w.u8(0x02);
-    w.uleb(0);
-    out.bytes(section(7, vec([w.finish()])));
-  }
-
+  out.bytes(prefix);
+  if (compiled.length > 0) out.bytes(section(10, vec(compiled.map((c) => c.code))));
   return { bytes: out.finish(), exports: compiled.map((c) => c.exp), wasmSkipped: skipped };
 }
 
+const WASM_MODULES = new WeakMap<Uint8Array, WebAssembly.Module>();
+let wasmModuleCompiles = 0;
+
+export function wasmModuleCompileCount(): number {
+  return wasmModuleCompiles;
+}
+
+export function getWasmModule(bytes: Uint8Array): WebAssembly.Module {
+  const cached = WASM_MODULES.get(bytes);
+  if (cached) return cached;
+  const module = new WebAssembly.Module(bytes as BufferSource);
+  wasmModuleCompiles++;
+  WASM_MODULES.set(bytes, module);
+  return module;
+}
+
 export async function instantiateWasm(bytes: Uint8Array): Promise<WebAssembly.Instance> {
-  const result = await WebAssembly.instantiate(bytes as BufferSource);
-  if (result instanceof WebAssembly.Instance) return result;
-  return result.instance;
+  const module = getWasmModule(bytes);
+  return await WebAssembly.instantiate(module);
 }
 
 export async function runWasmExport(

@@ -83,7 +83,9 @@ export function synthesizeFix(source: string, d: Diagnostic): FixPatch | null {
 }
 
 export function attachFixes(source: string, diagnostics: Diagnostic[]): Diagnostic[] {
-  return enrichDiagnostics(source, diagnostics).map((d) => {
+  const enriched = enrichDiagnostics(source, diagnostics);
+  if (enriched.every((d) => d.fix || !FIXABLE.has(d.code))) return enriched;
+  return enriched.map((d) => {
     const fix = synthesizeFix(source, d);
     return fix ? { ...d, fix } : d;
   });

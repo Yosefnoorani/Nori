@@ -18,6 +18,8 @@ export class ParseError extends Error {
 const OPS = ALL_OPS;
 
 const SIDE = new Set(["log", "net.post", "db.query", "ai.infer"]);
+const PRIM_TYPES = new Set(["f64", "i64", "bool", "str"]);
+const DECL_START = new Set(["mod", "cap", "schema", "table", "query", "frame", "route", "connector", "fn", "sim"]);
 
 export interface ParseResult {
   ast: ModuleAst | null;
@@ -27,8 +29,11 @@ export interface ParseResult {
 class Parser {
   private i = 0;
   readonly diagnostics: Diagnostic[] = [];
+  private readonly lines: string[];
 
-  constructor(private readonly tokens: Token[], private readonly source: string) {}
+  constructor(private readonly tokens: Token[], private readonly source: string) {
+    this.lines = source.split(/\n/);
+  }
 
   private peek(n = 0): Token {
     return this.tokens[Math.min(this.i + n, this.tokens.length - 1)]!;
@@ -106,7 +111,7 @@ class Parser {
     const t = this.peek();
     if (t.kind === "attr") return true;
     if (t.kind !== "ident") return false;
-    return ["mod", "cap", "schema", "table", "query", "frame", "route", "connector", "fn", "sim"].includes(t.value);
+    return DECL_START.has(t.value);
   }
 
   private parseDecl(): TopLevel {
@@ -401,7 +406,7 @@ class Parser {
   }
 
   private sliceFnSource(startLine: number): string {
-    const lines = this.source.split(/\n/);
+    const lines = this.lines;
     // include attributes immediately above fn
     let from = startLine - 1;
     while (from > 0 && lines[from - 1]!.trim().startsWith("@")) from--;
@@ -409,9 +414,10 @@ class Parser {
     let to = from;
     for (let i = from; i < lines.length; i++) {
       const l = lines[i]!;
-      for (const ch of l) {
-        if (ch === "{") depth++;
-        if (ch === "}") depth--;
+      for (let c = 0; c < l.length; c++) {
+        const ch = l.charCodeAt(c);
+        if (ch === 123) depth++;
+        if (ch === 125) depth--;
       }
       to = i;
       if (depth === 0 && l.includes("}")) break;
@@ -425,7 +431,7 @@ class Parser {
       const t = this.peek();
       if (t.kind === "eof" || t.kind === "lbrace") break;
       // stop if next decl-like
-      if (t.kind === "ident" && ["mod", "cap", "schema", "table", "query", "frame", "route", "connector", "fn", "sim"].includes(t.value) && parts.length > 0) break;
+      if (t.kind === "ident" && DECL_START.has(t.value) && parts.length > 0) break;
       parts.push(t.value);
       this.i++;
       if (this.at("lbrace")) break;
@@ -553,7 +559,7 @@ class Parser {
     }
     if (this.matchIdent("frame")) return { kind: "named", name: "frame", line: t.line };
     if (this.matchIdent("Domain")) return { kind: "domain", line: t.line };
-    if (this.at("ident") && ["f64", "i64", "bool", "str"].includes(t.value)) {
+    if (this.at("ident") && PRIM_TYPES.has(t.value)) {
       this.i++;
       return { kind: "prim", name: t.value as "f64" | "i64" | "bool" | "str", line: t.line };
     }

@@ -4,7 +4,7 @@ import type {
 } from "./ast.js";
 import { ByteReader, ByteWriter } from "./leb128.js";
 import { bytesToHex, sha256Bytes, sha256Hex } from "./sha256.js";
-import type { FunctionBinaryCache } from "./compile-cache.js";
+import type { FunctionBinaryCache, FunctionCacheEntry } from "./compile-cache.js";
 
 export const NRB_MAGIC = Uint8Array.of(0x00, 0x6e, 0x6f, 0x72, 0x69); // \0nori
 export const NRB_VERSION = 1;
@@ -403,7 +403,8 @@ function writeDecl(w: ByteWriter, d: TopLevel, hashes: FunctionHash[], cache?: F
       w.str(d.name); w.str(d.domain); w.u8(d.allowSecrets ? 1 : 0); w.uleb(d.line); break;
     case "fn": {
       const prev = cache?.functions.get(d.name);
-      const sourceHash = cache ? sha256Hex(d.source) : "";
+      const sourceUnchanged = Boolean(prev && prev.source === d.source && prev.line === d.line && prev.hash);
+      const sourceHash = cache ? (sourceUnchanged ? prev!.hash : sha256Hex(d.source)) : "";
       let payload: Uint8Array;
       let hashBytes: Uint8Array;
       let hashHex: string;
@@ -422,16 +423,20 @@ function writeDecl(w: ByteWriter, d: TopLevel, hashes: FunctionHash[], cache?: F
       w.bytes(payload);
       if (cache) {
         const keepWasm = Boolean(prev && prev.hash === sourceHash && prev.wasmReady);
-        cache.functions.set(d.name, {
+        const entry: FunctionCacheEntry = {
           hash: sourceHash,
           line: d.line,
+          source: d.source,
           nrbPayload: payload,
           nrbHashBytes: hashBytes,
           nrbHashHex: hashHex,
           wasmReady: keepWasm,
           wasmCode: keepWasm ? prev!.wasmCode : null,
           wasmExport: keepWasm ? prev!.wasmExport : null,
-        });
+        };
+        if (keepWasm && prev?.wasmIndexKey !== undefined) entry.wasmIndexKey = prev.wasmIndexKey;
+        if (keepWasm && prev?.wasmSkipReason !== undefined) entry.wasmSkipReason = prev.wasmSkipReason;
+        cache.functions.set(d.name, entry);
       }
       break;
     }
@@ -489,6 +494,12 @@ export function encodeNrb(mod: ModuleAst, cache?: FunctionBinaryCache): NrbModul
     const live = new Set(mod.decls.filter((d) => d.kind === "fn").map((d) => d.name));
     for (const name of [...cache.functions.keys()]) {
       if (!live.has(name)) cache.functions.delete(name);
+    }
+    if (cache.verifyFunctions) {
+      for (const key of [...cache.verifyFunctions.keys()]) {
+        const name = key.split("\0")[0]!;
+        if (!live.has(name)) cache.verifyFunctions.delete(key);
+      }
     }
   }
   return { bytes: w.finish(), hashes };

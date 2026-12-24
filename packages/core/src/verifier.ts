@@ -1,5 +1,5 @@
 import type {
-  FnNode, Instr, ModuleAst, Operand, Opcode, ParamNode, QueryNode, TableNode, TypeNode,
+  FnNode, Instr, ModuleAst, Operand, Opcode, ParamNode, QueryNode, TableNode, TopLevel, TypeNode,
 } from "./ast.js";
 import { isSecretType, typeToString, typesEqual, unwrapSecret } from "./ast.js";
 import { checkCompat } from "./compat.js";
@@ -14,6 +14,12 @@ import {
   checkReturnPostconditions,
   validateContracts,
 } from "./contracts.js";
+import {
+  cloneDiagnostics,
+  verifyCacheKey,
+  type FunctionBinaryCache,
+} from "./compile-cache.js";
+import { sha256Hex } from "./sha256.js";
 
 interface Symbols {
   schemas: Map<string, { fields: Map<string, TypeNode> }>;
@@ -393,7 +399,9 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
   const domains = grantedDomains(fn);
   const ranges = loopRanges(fn);
   const labels = new Set<string>();
+  const laterDefs = new Set<number>();
   for (const ins of fn.body) {
+    if (ins.kind === "assign") laterDefs.add(ins.dest);
     if (ins.kind !== "label") continue;
     if (labels.has(ins.name)) {
       out.push(diag({
@@ -408,8 +416,6 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
 
   const handleOp = (op: string, args: Operand[], schema: string | undefined, dest: number | null, line: number, idx: number) => {
     checkEffect(fn, op, line, dest, out);
-    const laterDefs = new Set<number>();
-    for (const ins of fn.body) if (ins.kind === "assign") laterDefs.add(ins.dest);
     const vals = args.map((a, i) => {
       // First argument of several ops is a symbol, not a value.
       if (i === 0 && a.kind === "name" && SYMBOL_FIRST_ARG.has(op) && op !== "slice.map" && op !== "slice.filter" && op !== "slice.flat_map" && op !== "slice.group_by" && op !== "slice.any" && op !== "slice.all" && op !== "slice.reduce") {
@@ -1093,12 +1099,106 @@ function verifyQueries(mod: ModuleAst, sym: Symbols, out: Diagnostic[]): void {
   }
 }
 
-export function verifyModule(mod: ModuleAst): CheckResult {
+function serializeNonFn(d: TopLevel): string {
+  switch (d.kind) {
+    case "mod": return `mod ${d.name}`;
+    case "intent": return `intent ${d.text}`;
+    case "cap": return `cap ${d.name}:${typeToString(d.type)}`;
+    case "schema":
+      return `schema ${d.name}{${d.fields.map((f) => `${f.name}:${typeToString(f.type)}:${f.flags.join("+")}`).join(";")}}`;
+    case "table":
+      return `table ${d.name}{${d.columns.map((c) => `${c.name}:${typeToString(c.type)}:${c.flags.join("+")}`).join(";")}}`;
+    case "query": {
+      const params = d.params.map((p) => `${p.cap ? "cap " : ""}${p.name}:${typeToString(p.type)}`).join(",");
+      const preds = d.preds.map((p) => {
+        if (p.kind === "eq_param") return `${p.column}=$${p.param}`;
+        if (p.kind === "eq_tenant") return `${p.column}=ctx.tenant`;
+        return `${p.column}=${p.value}`;
+      }).join("&");
+      const joins = d.joins.map((j) => `${j.table}:${j.left}=${j.right}`).join(",");
+      const order = d.orderBy.map((o) => `${o.column}:${o.dir}`).join(",");
+      return `query ${d.name}(${params})->${d.table}|${d.op}|${d.columns.join(",")}|${preds}|${joins}|${d.groupBy.join(",")}|${order}|${d.limit ?? ""}|${d.offset ?? ""}`;
+    }
+    case "frame":
+      return `frame ${d.name}{${d.columns.map((c) => `${c.name}:${typeToString(c.type)}`).join(";")}}`;
+    case "route":
+      return `route ${d.name} ${d.method} ${d.path} ${d.handler}`;
+    case "connector":
+      return `connector ${d.name} ${d.domain} ${d.allowSecrets ? 1 : 0}`;
+    case "sim":
+      return `sim ${d.name} ${d.runs} ${d.seed} ${d.faults.timeout},${d.faults.crash},${d.faults.deadlock} ${d.target} ${d.durable ? 1 : 0}`;
+    case "compat":
+      return `compat ${d.from}->${d.to}`;
+    case "fn":
+      return "";
+  }
+}
+
+function serializeFnInterface(fn: FnNode): string {
+  const params = fn.params.map((p) => `${p.cap ? "cap " : ""}${p.name}:${typeToString(p.type)}`).join(",");
+  const contracts = fn.contracts.map((c) => `${c.kind}:${c.expr}`).join(";");
+  const policy = fn.policy ? `${fn.policy.timeoutMs},${fn.policy.retry},${fn.policy.circuitBreaker}` : "";
+  return `fn ${fn.name}(${params})->${typeToString(fn.ret)}|${fn.mode.mem},${fn.mode.fx},${fn.mode.conc}|dur=${fn.durable ? 1 : 0}|pol=${policy}|${contracts}`;
+}
+
+export function moduleInterfaceSerial(mod: ModuleAst): string {
+  const parts: string[] = [`module ${mod.name}`];
+  for (const d of mod.decls) {
+    if (d.kind === "fn") parts.push(serializeFnInterface(d));
+    else parts.push(serializeNonFn(d));
+  }
+  return parts.join("\n");
+}
+
+export function moduleInterfaceFingerprint(mod: ModuleAst): string {
+  return sha256Hex(moduleInterfaceSerial(mod));
+}
+
+function cachedSourceHash(fn: FnNode, cache: FunctionBinaryCache): string {
+  const prev = cache.functions.get(fn.name);
+  if (prev?.source === fn.source && prev.line === fn.line && prev.hash) return prev.hash;
+  return sha256Hex(fn.source);
+}
+
+export function verifyModule(mod: ModuleAst, cache?: FunctionBinaryCache): CheckResult {
   const out: Diagnostic[] = [];
   const sym = collect(mod, out);
   verifyQueries(mod, sym, out);
+  let fingerprint = "";
+  if (cache) {
+    const serial = moduleInterfaceSerial(mod);
+    fingerprint = cache.interfaceSerial === serial && cache.interfaceFingerprint
+      ? cache.interfaceFingerprint
+      : sha256Hex(serial);
+    cache.interfaceSerial = serial;
+    if (!cache.verifyFunctions) cache.verifyFunctions = new Map();
+    if (cache.interfaceFingerprint !== fingerprint) {
+      cache.interfaceFingerprint = fingerprint;
+      cache.verifyFunctions.clear();
+    }
+  }
   for (const d of mod.decls) {
-    if (d.kind === "fn") verifyFn(d, sym, out);
+    if (d.kind === "fn") {
+      if (cache?.verifyFunctions) {
+        const hash = cachedSourceHash(d, cache);
+        const key = verifyCacheKey(d.name, d.line);
+        const hit = cache.verifyFunctions.get(key);
+        if (hit && hit.fingerprint === fingerprint && hit.hash === hash && hit.line === d.line) {
+          if (hit.diagnostics.length) out.push(...cloneDiagnostics(hit.diagnostics));
+        } else {
+          const start = out.length;
+          verifyFn(d, sym, out);
+          cache.verifyFunctions.set(key, {
+            fingerprint,
+            hash,
+            line: d.line,
+            diagnostics: start === out.length ? [] : cloneDiagnostics(out.slice(start)),
+          });
+        }
+      } else {
+        verifyFn(d, sym, out);
+      }
+    }
     if (d.kind === "route" && !sym.fns.has(d.handler)) {
       out.push(diag({
         fn: d.handler, instr: null, code: "E200_UNKNOWN_CALL",
@@ -1106,6 +1206,12 @@ export function verifyModule(mod: ModuleAst): CheckResult {
         fix_hint: `Declare fn ${d.handler}.`,
         line: d.line,
       }));
+    }
+  }
+  if (cache?.verifyFunctions) {
+    const live = new Set(mod.decls.filter((d): d is FnNode => d.kind === "fn").map((d) => verifyCacheKey(d.name, d.line)));
+    for (const key of [...cache.verifyFunctions.keys()]) {
+      if (!live.has(key)) cache.verifyFunctions.delete(key);
     }
   }
   out.push(...checkCompat(mod));

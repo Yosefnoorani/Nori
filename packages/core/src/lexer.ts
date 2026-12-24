@@ -31,159 +31,185 @@ const ATTRS = new Set([
   "runs", "seed", "faults",
 ]);
 
+const SINGLE: Record<number, TokenKind> = {
+  123: "lbrace",
+  125: "rbrace",
+  40: "lparen",
+  41: "rparen",
+  60: "langle",
+  62: "rangle",
+  44: "comma",
+  58: "colon",
+  61: "eq",
+  46: "dot",
+  36: "dollar",
+};
+
 export class LexError extends Error {
   constructor(message: string, readonly line: number, readonly col: number) {
     super(message);
   }
 }
 
+function isDigit(c: number): boolean {
+  return c >= 48 && c <= 57;
+}
+
+function isIdentStart(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function isIdentCont(c: number): boolean {
+  return isIdentStart(c) || isDigit(c) || c === 46;
+}
+
+function isAttrCont(c: number): boolean {
+  return isIdentStart(c) || isDigit(c);
+}
+
 export function lex(source: string): Token[] {
   const tokens: Token[] = [];
+  const n = source.length;
   let i = 0;
   let line = 1;
   let col = 1;
 
-  const peek = (n = 0) => source[i + n] ?? "";
+  const peekCode = (off = 0) => (i + off < n ? source.charCodeAt(i + off) : -1);
+
   const advance = () => {
-    const ch = source[i] ?? "";
+    const c = source.charCodeAt(i);
     i++;
-    if (ch === "\n") {
+    if (c === 10) {
       line++;
       col = 1;
     } else {
       col++;
     }
-    return ch;
+    return c;
   };
 
-  while (i < source.length) {
-    const ch = peek();
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+  while (i < n) {
+    const ch = peekCode();
+    if (ch === 32 || ch === 9 || ch === 13 || ch === 10) {
       advance();
       continue;
     }
-    if (ch === "/" && peek(1) === "/") {
-      while (i < source.length && peek() !== "\n") advance();
+    if (ch === 47 && peekCode(1) === 47) {
+      while (i < n && peekCode() !== 10) advance();
       continue;
     }
-    if (ch === "#") {
-      while (i < source.length && peek() !== "\n") advance();
+    if (ch === 35) {
+      while (i < n && peekCode() !== 10) advance();
       continue;
     }
 
     const startLine = line;
     const startCol = col;
 
-    if (ch === '"') {
+    if (ch === 34) {
       advance();
       let s = "";
-      while (i < source.length && peek() !== '"') {
-        if (peek() === "\n") throw new LexError("unterminated string", startLine, startCol);
-        if (peek() === "\\") {
+      let chunk = i;
+      while (i < n && peekCode() !== 34) {
+        const c = peekCode();
+        if (c === 10) throw new LexError("unterminated string", startLine, startCol);
+        if (c === 92) {
+          s += source.slice(chunk, i);
           advance();
           const esc = advance();
-          s += esc === "n" ? "\n" : esc === "t" ? "\t" : esc;
+          s += esc === 110 ? "\n" : esc === 116 ? "\t" : String.fromCharCode(esc);
+          chunk = i;
         } else {
-          s += advance();
+          advance();
         }
       }
-      if (peek() !== '"') throw new LexError("unterminated string", startLine, startCol);
+      if (peekCode() !== 34) throw new LexError("unterminated string", startLine, startCol);
+      s += source.slice(chunk, i);
       advance();
       tokens.push({ kind: "string", value: s, line: startLine, col: startCol });
       continue;
     }
 
-    if (ch === "%") {
+    if (ch === 37) {
       advance();
-      let digits = "";
-      while (/[0-9]/.test(peek())) digits += advance();
-      if (!digits) throw new LexError("expected SSA index after %", startLine, startCol);
-      tokens.push({ kind: "ssa", value: digits, line: startLine, col: startCol });
+      const start = i;
+      while (isDigit(peekCode())) advance();
+      if (i === start) throw new LexError("expected SSA index after %", startLine, startCol);
+      tokens.push({ kind: "ssa", value: source.slice(start, i), line: startLine, col: startCol });
       continue;
     }
 
-    if (ch === "@") {
+    if (ch === 64) {
       advance();
-      let name = "";
-      while (/[A-Za-z0-9_]/.test(peek())) name += advance();
+      const start = i;
+      while (isAttrCont(peekCode())) advance();
+      const name = source.slice(start, i);
       if (!ATTRS.has(name)) throw new LexError(`unknown attribute @${name}`, startLine, startCol);
       tokens.push({ kind: "attr", value: name, line: startLine, col: startCol });
       continue;
     }
 
-    if (ch === "-" && peek(1) === ">") {
+    if (ch === 45 && peekCode(1) === 62) {
       advance();
       advance();
       tokens.push({ kind: "arrow", value: "->", line: startLine, col: startCol });
       continue;
     }
 
-    if (ch === ">" && peek(1) === "=") {
+    if (ch === 62 && peekCode(1) === 61) {
       advance(); advance();
       tokens.push({ kind: "cmp", value: ">=", line: startLine, col: startCol });
       continue;
     }
-    if (ch === "<" && peek(1) === "=") {
+    if (ch === 60 && peekCode(1) === 61) {
       advance(); advance();
       tokens.push({ kind: "cmp", value: "<=", line: startLine, col: startCol });
       continue;
     }
-    if (ch === "=" && peek(1) === "=") {
+    if (ch === 61 && peekCode(1) === 61) {
       advance(); advance();
       tokens.push({ kind: "cmp", value: "==", line: startLine, col: startCol });
       continue;
     }
-    if (ch === "!" && peek(1) === "=") {
+    if (ch === 33 && peekCode(1) === 61) {
       advance(); advance();
       tokens.push({ kind: "cmp", value: "!=", line: startLine, col: startCol });
       continue;
     }
-    if (ch === "=") {
+    if (ch === 61) {
       advance();
       tokens.push({ kind: "eq", value: "=", line: startLine, col: startCol });
       continue;
     }
 
-    if ((ch === "-" && /[0-9]/.test(peek(1))) || /[0-9]/.test(ch)) {
-      let num = "";
-      if (ch === "-") num += advance();
-      while (/[0-9]/.test(peek())) num += advance();
-      if (peek() === "." && /[0-9]/.test(peek(1))) {
-        num += advance();
-        while (/[0-9]/.test(peek())) num += advance();
+    if ((ch === 45 && isDigit(peekCode(1))) || isDigit(ch)) {
+      const start = i;
+      if (ch === 45) advance();
+      while (isDigit(peekCode())) advance();
+      if (peekCode() === 46 && isDigit(peekCode(1))) {
+        advance();
+        while (isDigit(peekCode())) advance();
       }
-      tokens.push({ kind: "number", value: num, line: startLine, col: startCol });
+      tokens.push({ kind: "number", value: source.slice(start, i), line: startLine, col: startCol });
       continue;
     }
 
-    if (/[A-Za-z_]/.test(ch)) {
-      let id = "";
-      while (/[A-Za-z0-9_.]/.test(peek())) id += advance();
-      tokens.push({ kind: "ident", value: id, line: startLine, col: startCol });
+    if (isIdentStart(ch)) {
+      const start = i;
+      advance();
+      while (isIdentCont(peekCode())) advance();
+      tokens.push({ kind: "ident", value: source.slice(start, i), line: startLine, col: startCol });
       continue;
     }
 
-    const single: Record<string, TokenKind> = {
-      "{": "lbrace",
-      "}": "rbrace",
-      "(": "lparen",
-      ")": "rparen",
-      "<": "langle",
-      ">": "rangle",
-      ",": "comma",
-      ":": "colon",
-      "=": "eq",
-      ".": "dot",
-      "$": "dollar",
-    };
-    const kind = single[ch];
+    const kind = SINGLE[ch];
     if (kind) {
       advance();
-      tokens.push({ kind, value: ch, line: startLine, col: startCol });
+      tokens.push({ kind, value: source[i - 1]!, line: startLine, col: startCol });
       continue;
     }
 
-    throw new LexError(`unexpected character '${ch}'`, startLine, startCol);
+    throw new LexError(`unexpected character '${source[i]}'`, startLine, startCol);
   }
 
   tokens.push({ kind: "eof", value: "", line, col });

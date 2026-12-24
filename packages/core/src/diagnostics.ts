@@ -82,18 +82,25 @@ export function failResult(diagnostics: Diagnostic[]): CheckResult {
   return { status: diagnostics.some((d) => d.status === "error") ? "error" : "ok", diagnostics };
 }
 
+function splitLines(source: string): string[] {
+  return source.split(/\r?\n/);
+}
+
 function lineText(source: string, line: number): string {
   if (line <= 0) return "";
-  return source.split(/\r?\n/)[line - 1] ?? "";
+  return splitLines(source)[line - 1] ?? "";
 }
 
 function firstNonWsCol(text: string): number {
-  const m = /\S/.exec(text);
-  return m ? m.index + 1 : 1;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c !== 32 && c !== 9 && c !== 13) return i + 1;
+  }
+  return 1;
 }
 
-export function enrichDiagnostic(source: string, d: Diagnostic): Diagnostic {
-  const text = lineText(source, d.line);
+function enrichDiagnosticLines(lines: string[], d: Diagnostic): Diagnostic {
+  const text = d.line <= 0 ? "" : (lines[d.line - 1] ?? "");
   const col = d.col > 1 ? d.col : firstNonWsCol(text);
   const endCol = Math.max(col, text.trimEnd().length + 1);
   const next: Diagnostic = {
@@ -111,8 +118,13 @@ export function enrichDiagnostic(source: string, d: Diagnostic): Diagnostic {
   return next;
 }
 
+export function enrichDiagnostic(source: string, d: Diagnostic): Diagnostic {
+  return enrichDiagnosticLines(splitLines(source), d);
+}
+
 export function enrichDiagnostics(source: string, diagnostics: Diagnostic[]): Diagnostic[] {
-  return diagnostics.map((d) => enrichDiagnostic(source, d));
+  const lines = splitLines(source);
+  return diagnostics.map((d) => enrichDiagnosticLines(lines, d));
 }
 
 export function formatDiagnosticPretty(source: string, d: Diagnostic, file = "<source>"): string {
