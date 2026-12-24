@@ -1,24 +1,35 @@
 # Nori v0.1
 
-> AI-native language: models write flat SSA, Nori verifies capabilities, secrets, tenants, and queries, then emits `.nrb` + Wasm.
+> AI-native language: models write flat SSA, Nori verifies capabilities, secrets, tenants, contracts, and queries, then emits `.nrb` + Wasm.
 
 ## Use
 - Source `.nori`, binary `.nrb` (`\0nori`)
-- CLI: `nori check|build|run|sim|view|bench|compat`
-- MCP: `nori-mcp` tools `nori_spec`, `nori_check`, `nori_build_and_run`, `nori_simulate`, `nori_human_view`
+- CLI: `nori check|fix|fmt|build|run|serve|sim|view|bench|compat|decode|hex`
+- `nori check --json` or `nori check --format sarif`
+- `nori fix <file> [--write]`, `nori fmt <file> [--check|--write]`
+- `nori run <file> [--fn name] [--db path] [--tenant id] [--idempotency-key key]`
+- `nori serve <file> [--port 3000] [--db ./nori.db]`
+- MCP `nori-mcp`: `nori_spec`, `nori_check`, `nori_fix`, `nori_fmt`, `nori_inspect`, `nori_compile`, `nori_run`, `nori_sim`, `nori_build_and_run`, `nori_simulate`, `nori_human_view`
+
+## Closed loop
+1. `nori_check` the module.
+2. On error, `nori_fix`, then repair from `diagnostics[].fix_hint`.
+3. `nori_fmt`, then `nori_sim` or `nori_run`.
 
 ## Rules models must obey
-- One assignment per `%N`; use after def
+- One assignment per `%N`; use after def; every function has `ret`
 - `fx=pure` cannot `log` / `net.post` / `db.query` / `ai.infer`
-- Table/domain access needs an explicit `cap` parameter
-- Never log, return, or exfiltrate `secret<T>`
-- Tenant tables require `tenant = ctx.tenant`
+- Table and JOIN access needs an explicit `Table` or `DbRead` cap
+- Domain caps match the connector domain name
+- `secret<T>` stays tainted until `hmac.sha256` or `webhook.verify`
+- Tenant tables, including JOIN partners, require `tenant = ctx.tenant`
 - Queries are structured; never pass raw SQL
-- `ai.infer<Schema>` needs `LlmCap<max_cost, timeout>`
-- Diagnostics are JSON with `fix_hint`
+- `ai.infer<Schema>` needs `cap llm: LlmCap<max_cost, timeout>` with positive budgets
+- `@pre` / `@post` are static comparisons; `@post` may name `result`
+- Diagnostics include `code`, `fix_hint`, `line`, and `col`
 
 ## Spec
 See `NORI-SPEC.md` and `nori.gbnf`.
 
 ## Rosetta examples
-`examples/rosetta/` maps Python, JavaScript/TypeScript, Rust, Go, C, SQL, and R patterns onto Nori. Each `.nori` file must pass `nori check`. Few-shot rows live in `examples/rosetta/dataset.jsonl`.
+`examples/rosetta/` maps Python, JavaScript/TypeScript, Rust, Go, C, SQL, and R patterns onto Nori. Each `.nori` file must pass `nori check`. Few-shot translations live in `examples/rosetta/dataset.jsonl`. Diagnostic-repair pairs live in `examples/rosetta/repairs.jsonl` (`id`, `expected_code`, `prompt`, `broken`, `fixed`).

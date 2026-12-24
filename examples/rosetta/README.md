@@ -8,6 +8,12 @@ Train or prompt from `dataset.jsonl`. Each line is one function:
 { "id", "category", "function_name", "source_languages", "prompt", "nori_code" }
 ```
 
+Diagnostic-repair few-shots live in `repairs.jsonl`. Each line is one broken/fixed pair:
+
+```json
+{ "id", "expected_code", "prompt", "broken", "fixed" }
+```
+
 ```bash
 node packages/cli/dist/main.js check examples/rosetta/01_math_algorithms.nori
 node packages/cli/dist/main.js run examples/rosetta/01_math_algorithms.nori --fn taxed

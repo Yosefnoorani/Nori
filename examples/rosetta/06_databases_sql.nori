@@ -44,7 +44,7 @@ query get_charge(id: str) -> charges {
 }
 
 query upsert_charge(id: str, customer: str, amount: f64) -> charges {
-  upsert into charges (id, tenant, customer, amount) values ($id, ctx.tenant, $customer, $amount)
+  upsert into charges(id, tenant, customer, amount) values($id, ctx.tenant, $customer, $amount)
 }
 
 @mode(mem=own, fx=db_read, conc=async)

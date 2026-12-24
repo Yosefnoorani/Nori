@@ -1,69 +1,46 @@
 # Nori v0.1
 
-Nori is an AI-native language. Models emit flat SSA; the toolchain verifies, hashes, compiles, and explains it.
+Models emit flat SSA. Nori verifies caps, secrets, tenants, contracts, and queries, then emits `.nrb` and Wasm.
 
 ## Files
-- Source: `.nori`
-- Binary: `.nrb` magic `\0nori`, version `1`, LEB128, SHA-256 per function
-- Wasm: numeric / control-flow / fold functions
+`.nori` source. `.nrb` magic `\0nori`, version `1`, LEB128, SHA-256 per function. Wasm for numeric and fold functions.
 
 ## Module
-```
-mod name
-@intent "..."
-cap x: Domain | Table<t> | LlmCap<cost, ms>
-schema S { field: type }
-table T { col: type [pk|tenant] }
-query q(p: type) -> T { select cols from T where col = $p and tenant = ctx.tenant }
-query q(...) -> T { insert|upsert into T (cols) values (...) }
-query q(...) -> T { select cols from T where tenant = ctx.tenant join U on a = b group by c order by d desc limit N offset K }
-frame F { col: type }
-route r { method "POST"  path "/x"  handler f }
-connector c { domain d  [allow_secrets true] }
-@mode(mem=own|arena|raw, fx=pure|io|net|db_read|db_write|alloc, conc=async|simd)
-@policy(timeout=N, retry=N, circuit_breaker=N)
-@durable
-fn f(cap c: Domain, x: type) -> type
-  @pre expr
-  @post expr
-{ instr* }
-sim s { @runs(N) @seed(N) @faults(timeout=p, crash=p, deadlock=p) target f  durable true|false }
-@compat(Old -> New)
-```
+`mod` `@intent` `cap` `schema` `table` `query` `frame` `route` `connector` `fn` `sim` `@compat`.
+Queries: `select`/`insert`/`upsert`, `where`/`join`/`group by`/`order by`/`limit`/`offset`, predicates `col = $p|ctx.tenant|lit`, JOIN `table.col`.
+`connector { domain d allow_secrets true }`. `@mode(mem, fx, conc)` `@policy(timeout, retry, circuit_breaker)` `@durable`.
+`fn f(...) -> type` then `@pre`/`@post` then `{ instr* }`. `sim { @runs @seed @faults target durable }`.
 
 ## Types
-`f64` `i64` `bool` `str` `secret<T>` `result<T,E>` `slice<T>` `frame` `Table<T>` `DbRead<T, tenant=ctx.tenant>` schema names.
+`f64` `i64` `bool` `str` `secret<T>` `result<T,E>` `slice<T>` `frame` `Table<T>` `DbRead<T, tenant=ctx.tenant>` `LlmCap<cost, ms>` `Domain` schemas.
 
 ## SSA
-`%N = op args` once. Use after def. `ret`, `br_if %c label`, `br label`, `label name`.
+Assign `%N` once; use after def. `ret`, `br label`, `br_if %c label`, `label name`. Loops use `phi`. `i64` literals may be negative. Predicates may use `table.col`.
+Ops: arithmetic, `phi`, `call`, `try`, `log`, `net.post`, `db.query`, `ai.infer<S>`, `slice.*`, `str.*`, `json.*`, `result.*`, `async.*`, `policy.retry`, `db.query_batch`, `stats.*`, `frame.*`, `hmac.sha256`, `webhook.verify`, `rag.retrieve`. Full list: `nori.gbnf`.
 
-Ops: `add.f64 sub.f64 mul.f64 div.f64 add.i64 sub.i64 mul.i64 lt.f64 gt.f64 eq.i64 fold.add.f64 call try log net.post db.query ai.infer<S>`.
-Also: `phi`, `clamp.f64`, `slice.map/filter/reduce`, `str.split`, `json.parse`, `result.ok`, `async.fanout`, `db.query_batch`, `stats.mean`, `frame.filter`, `hmac.sha256`, `rag.retrieve`. Loops use `phi` because SSA names are assigned once.
+## Security
+- `fx=pure` bans `log`/`net.post`/`db.query`/`ai.infer`. `async.spawn`, `async.fanout`, `policy.retry`, and `slice.*` require the caller `fx` to subsume the callee.
+- Each queried table, including JOIN targets, needs `Table<T>` or `DbRead<T, tenant=ctx.tenant>`.
+- Domain caps match by name: `domain billing` needs `cap billing: Domain`.
+- `ai.infer` needs `cap: LlmCap<cost, ms>` with both `> 0`. Passed caps need `have >= need > 0`.
+- `secret<T>` taint survives assign, `phi`, strings, JSON, and queries. Declassify with `hmac.sha256` or `webhook.verify`. Secrets may cross `net.post` only with `allow_secrets true`.
+- Tenant tables need `tenant = ctx.tenant`. JOIN partners need `table.tenant = ctx.tenant` or a tenant join.
+- Structured queries only. Loop `db.query` is N+1; use `db.query_batch`.
 
-## Verifier
-JSON: `{status, fn, instr, code, message, fix_hint, line}`.
+## Contracts
+`@pre`/`@post`: `name|result|ret` `>=|<=|>|<|==|!=` `name|number`. `@pre` names params; `@post` may use `result`. Intervals are checked statically. `@durable` journals steps. `@policy` sets timeout, retry, circuit breaker.
 
-| Code | Rule |
-|---|---|
-| E210 | SSA reassignment |
-| E211 | use before def |
-| E300 | effect vs `@mode fx` (`pure` bans io/net/db/ai) |
-| E410 | missing `cap` for table/domain |
-| E420 | `secret<T>` logged, returned plain, or sent to unauthorized domain |
-| E430 | tenant table without `tenant = ctx.tenant` |
-| E501 | unknown column |
-| E502 | raw SQL string |
-| E510 | `db.query` in a loop |
-| E610 | breaking `@compat` change |
-| E710 | `ai.infer` without `LlmCap` |
+## Diagnostics
+`{status, severity, fn, instr, code, message, fix_hint, line, col, span?, fix?}`
 
-Queries are structured, so injection is unrepresentable.
+`E100_PARSE` syntax. `E200_UNKNOWN_NAME` unknown value. `E200_TYPE` type mismatch. `E200_UNKNOWN_CALL` unknown function. `E200_ARITY` arity. `E200_UNKNOWN_LABEL` missing label. `E210_SSA_REASSIGN` reassign. `E211_USE_BEFORE_DEF` use before def. `E212_DUPLICATE_LABEL` duplicate label. `E213_DUPLICATE_DECL` duplicate decl. `E214_MISSING_RET` missing `ret`. `E230_CONTRACT_INVALID` bad contract. `E230_CONTRACT_UNSAT` contradictory `@pre`. `E231_CONTRACT_PRE_VIOLATED` call breaks `@pre`. `E232_CONTRACT_POST_VIOLATED` return breaks `@post`. `E233_DIV_BY_ZERO` divisor may be 0. `E300_EFFECT` effect exceeds `fx`. `E410_CAPABILITY_DENIED` missing or weak cap. `E420_SECRET_LEAK` secret leak. `E430_TENANT_ISOLATION` missing tenant filter. `E501_UNKNOWN_COLUMN` unknown query or column. `E502_SQL_INJECTION` raw SQL. `E510_DB_N_PLUS_ONE` query in a loop. `E610_BREAKING_SCHEMA` breaking `@compat`. `E710_AI_BUDGET_REQUIRED` `ai.infer` without `LlmCap`.
+
+## LLM loop
+`nori_check`; on error `nori_fix` and repair from `fix_hint`; `nori_fmt`; then `nori_sim` or `nori_run`.
+CLI `check|fix|fmt|build|run|serve|sim`. MCP `nori_check` `nori_fix` `nori_fmt` `nori_inspect` `nori_compile` `nori_run` `nori_sim`.
 
 ## Runtime
-Tier-3 `@pre`/`@post` guards trap in Wasm (`unreachable`). `sim` uses a seeded PRNG. Durable journals recover crashes with 0 double-charges.
-
-## Human view
-Deterministic TypeScript-like pseudocode plus a security audit of intents, caps, domains, tables, and secrets.
+Contract guards trap in Wasm. `sim` is seeded. Durable journals recover with 0 double-charges. `nori serve` stores tables and journals in SQLite.
 
 ## Rosetta
-See `examples/rosetta/` and `examples/rosetta/dataset.jsonl` for cross-language translations.
+`examples/rosetta/`, `dataset.jsonl`, `repairs.jsonl`.

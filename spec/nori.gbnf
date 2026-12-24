@@ -13,12 +13,13 @@ flag ::= "pk" | "tenant"
 
 query-decl ::= "query" ident "(" params? ")" "->" ident "{" query-body "}"
 query-body ::= select-body | insert-body
-select-body ::= "select" ident ("," ident)* "from" ident select-tail*
-select-tail ::= "where" pred ("and" pred)* | "join" ident "on" ident "=" ident | "group" "by" ident ("," ident)* | "order" "by" ident ("asc" | "desc")? | "limit" number | "offset" number
-insert-body ::= ("insert" | "upsert") "into" ident "(" ident ("," ident)* ")" "values" "(" value ("," value)* ")"
+select-body ::= "select" col ("," col)* "from" ident select-tail*
+select-tail ::= "where" pred ("and" pred)* | "join" ident "on" col "=" col | "group" "by" col ("," col)* | "order" "by" col ("asc" | "desc")? | "limit" number | "offset" number
+insert-body ::= ("insert" | "upsert") "into" ident "(" col ("," col)* ")" "values" "(" value ("," value)* ")"
 frame-decl ::= "frame" ident "{" field* "}"
 route-decl ::= "route" ident "{" "method" string "path" string "handler" ident "}"
-pred ::= ident "=" value
+pred ::= col "=" value
+col ::= ident
 value ::= "$" ident | "ctx.tenant" | string | number | ident
 
 connector-decl ::= "connector" ident "{" "domain" ident ("allow_secrets" ("true" | "false"))? "}"
@@ -39,11 +40,12 @@ assign ::= ssa "=" opcode args
 ret ::= "ret" operand?
 br ::= "br_if" operand ident | "br" ident
 label ::= "label" ident
-side ::= sideop args
-opcode ::= "add.f64" | "sub.f64" | "mul.f64" | "div.f64" | "add.i64" | "sub.i64" | "mul.i64" | "lt.f64" | "gt.f64" | "eq.i64" | "fold.add.f64" | "call" | "try" | "phi" | stdlib | sideop | ai
-stdlib ::= "clamp.f64" | "lerp.f64" | "min.f64" | "max.f64" | "slice.map" | "slice.filter" | "slice.reduce" | "str.split" | "json.parse" | "result.ok" | "result.err" | "async.fanout" | "db.query_batch" | "stats.mean" | "frame.filter" | "hmac.sha256" | "rag.retrieve" | ident
+side ::= sideop args | ai args
+opcode ::= core | stdlib | sideop | ai
+core ::= "add.f64" | "sub.f64" | "mul.f64" | "div.f64" | "add.i64" | "sub.i64" | "mul.i64" | "lt.f64" | "gt.f64" | "eq.i64" | "fold.add.f64" | "call" | "try"
+stdlib ::= "min.f64" | "max.f64" | "abs.f64" | "clamp.f64" | "lerp.f64" | "lt.i64" | "gt.i64" | "div.i64" | "rem.i64" | "phi" | "vec.dot" | "vec.cosine" | "slice.f64" | "slice.map" | "slice.filter" | "slice.reduce" | "slice.zip" | "slice.flat_map" | "slice.group_by" | "slice.sort" | "slice.dedup" | "slice.chunk" | "slice.any" | "slice.all" | "slice.len" | "slice.get" | "str.split" | "str.join" | "str.trim" | "str.replace" | "str.regex_match" | "str.base64_encode" | "str.base64_decode" | "url.parse" | "url.encode" | "json.parse" | "json.stringify" | "result.ok" | "result.err" | "result.unwrap_or" | "result.is_ok" | "async.spawn" | "async.await" | "async.fanout" | "rate.limit" | "actor.send" | "actor.recv" | "policy.retry" | "db.query_batch" | "stats.mean" | "stats.median" | "stats.stddev" | "stats.percentile" | "stats.corr" | "stats.linreg" | "stats.rolling_mean" | "na.fill" | "na.is" | "frame.filter" | "frame.select" | "frame.mutate" | "frame.summarize" | "hmac.sha256" | "webhook.verify" | "rag.retrieve"
 sideop ::= "log" | "net.post" | "db.query"
-ai ::= "ai.infer" "<" ident ">"
+ai ::= "ai.infer" ("<" ident ">")?
 args ::= operand*
 
 sim-decl ::= "sim" ident "{" sim-item* "}"
@@ -55,7 +57,9 @@ type ::= prim | "secret" "<" type ">" | "result" "<" type "," type ">" | "slice"
 prim ::= "f64" | "i64" | "bool" | "str"
 operand ::= ssa | ident | number | string | "true" | "false" | "ctx.tenant" | "na"
 ssa ::= "%" [0-9]+
-expr ::= operand (">=" | "<=" | ">" | "<" | "==") operand
+expr ::= cval cmp cval
+cval ::= "result" | "ret" | ident | number
+cmp ::= ">=" | "<=" | "!=" | "==" | ">" | "<"
 
 ident ::= [A-Za-z_] [A-Za-z0-9_.]*
 number ::= "-"? [0-9]+ ("." [0-9]+)?

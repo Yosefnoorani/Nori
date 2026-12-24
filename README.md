@@ -87,7 +87,7 @@ const result = await runModule(ast, { fn: "taxed" });
 }
 ```
 
-Tools: `nori_spec`, `nori_check`, `nori_build_and_run`, `nori_simulate`, `nori_human_view`.
+Tools: `nori_spec`, `nori_check`, `nori_fix`, `nori_fmt`, `nori_inspect`, `nori_compile`, `nori_run`, `nori_sim`, `nori_build_and_run`, `nori_simulate`, `nori_human_view`.
 
 ### Browser
 
@@ -96,10 +96,10 @@ Tools: `nori_spec`, `nori_check`, `nori_build_and_run`, `nori_simulate`, `nori_h
 ### LLM adoption
 
 1. Put `spec/llms.txt` and `spec/NORI-SPEC.md` in the model context.
-2. Use `examples/rosetta/` and `examples/rosetta/dataset.jsonl` as few-shot translations from Python, JS/TS, Rust, Go, C, SQL, and R.
+2. Use `examples/rosetta/`, `dataset.jsonl`, and `repairs.jsonl` as few-shot translations and diagnostic repairs.
 3. Optionally constrain decoding with `spec/nori.gbnf`.
-4. Call `nori_check`. If `status=error`, feed `diagnostics[].fix_hint` back to the model.
-5. On success, `nori_build_and_run` or `nori_simulate`.
+4. Call `nori_check`. On error, `nori_fix`, then repair from `diagnostics[].fix_hint`.
+5. `nori_fmt`, then `nori_sim` or `nori_run`.
 
 ## Playground
 
