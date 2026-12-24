@@ -8,5 +8,7 @@ coverage/
 .vite/
 *.nrb
 *.wasm
+*.db
+nori.db
 .env
 .env.*

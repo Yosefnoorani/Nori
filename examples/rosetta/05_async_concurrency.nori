@@ -63,6 +63,6 @@ connector payments {
 @policy(timeout=5000, retry=2, circuit_breaker=5)
 fn post_with_breaker(cap payments: Domain, body: str) -> str
 {
-  %0 = net.post payments "https://pay.example/charge" body
+  %0 = net.post payments "https://payments/charge" body
   ret %0
 }

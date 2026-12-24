@@ -816,7 +816,7 @@ test("runtime net.post rejects secrets unless connector allows them", async () =
 connector billing_api { domain billing }
 @mode(mem=own, fx=net, conc=async)
 fn leak(cap billing: Domain, api_key: secret<str>) -> str {
-  %0 = net.post billing_api "https://billing.example" api_key
+  %0 = net.post billing_api "https://billing" api_key
   ret %0
 }
 `);
@@ -837,7 +837,7 @@ connector billing_api {
 }
 @mode(mem=own, fx=net, conc=async)
 fn send(cap billing: Domain, api_key: secret<str>) -> str {
-  %0 = net.post billing_api "https://billing.example" api_key
+  %0 = net.post billing_api "https://billing" api_key
   ret %0
 }
 `);
@@ -848,7 +848,7 @@ connector billing_api {
 }
 @mode(mem=own, fx=net, conc=async)
 fn send(cap billing: Domain, api_key: secret<str>) -> str {
-  %0 = net.post billing_api "https://billing.example" api_key
+  %0 = net.post billing_api "https://billing" api_key
   ret %0
 }
 `).status, "ok");
@@ -859,4 +859,186 @@ fn send(cap billing: Domain, api_key: secret<str>) -> str {
   });
   assert.equal(sent.ok, true, sent.error);
   assert.equal(sent.host.net.length, 1);
+});
+
+const durableSrc = `mod durable_host
+table charges {
+  id: str pk
+  tenant: str tenant
+  customer: str
+  amount: f64
+}
+query insert_charge(id: str, customer: str, amount: f64) -> charges {
+  insert into charges (id, tenant, customer, amount) values ($id, ctx.tenant, $customer, $amount)
+}
+query insert_audit(id: str, customer: str, amount: f64) -> charges {
+  insert into charges (id, tenant, customer, amount) values ($id, ctx.tenant, $customer, $amount)
+}
+connector billing_api { domain billing }
+@mode(mem=own, fx=db_write, conc=async)
+@durable
+fn persist_charge(cap charges: Table<charges>, id: str, customer: str, amount: f64) -> f64 {
+  %0 = db.query insert_charge id customer amount
+  %1 = db.query insert_audit id customer amount
+  ret amount
+}
+@mode(mem=own, fx=net, conc=async)
+@durable
+fn notify_charge(cap billing: Domain, body: str) -> str {
+  %0 = net.post billing_api "https://billing/charge" body
+  ret %0
+}
+`;
+
+test("durable idempotent replay skips duplicate side effects", async () => {
+  const ast = parse(durableSrc).ast;
+  assert.equal(checkSource(durableSrc).status, "ok", JSON.stringify(checkSource(durableSrc).diagnostics));
+  const host = defaultHost();
+  host.tables.charges = [];
+  const args = [{ t: "str", v: "ch_d1" }, { t: "str", v: "cust_9" }, { t: "f64", v: 7 }];
+  const first = await runModule(ast, {
+    fn: "persist_charge",
+    args,
+    host,
+    idempotencyKey: "pay-1",
+    preferWasm: false,
+  });
+  assert.equal(first.ok, true, first.error);
+  const posted = await runModule(ast, {
+    fn: "notify_charge",
+    args: [{ t: "str", v: "cust_9" }],
+    host,
+    idempotencyKey: "pay-1",
+    preferWasm: false,
+  });
+  assert.equal(posted.ok, true, posted.error);
+  assert.equal(host.tables.charges.length, 2);
+  assert.equal(host.net.length, 1);
+  const second = await runModule(ast, {
+    fn: "persist_charge",
+    args,
+    host,
+    idempotencyKey: "pay-1",
+    preferWasm: false,
+  });
+  const postedAgain = await runModule(ast, {
+    fn: "notify_charge",
+    args: [{ t: "str", v: "cust_9" }],
+    host,
+    idempotencyKey: "pay-1",
+    preferWasm: false,
+  });
+  assert.equal(second.ok, true, second.error);
+  assert.equal(second.replayed, true);
+  assert.equal(postedAgain.replayed, true);
+  assert.equal(host.tables.charges.length, 2);
+  assert.equal(host.net.length, 1);
+});
+
+test("durable crash recovery replays persisted steps", async () => {
+  const ast = parse(durableSrc).ast;
+  const host = defaultHost();
+  host.tables.charges = [];
+  const args = [{ t: "str", v: "ch_d2" }, { t: "str", v: "cust_9" }, { t: "f64", v: 9 }];
+  const crashed = await runModule(ast, {
+    fn: "persist_charge",
+    args,
+    host,
+    idempotencyKey: "pay-crash",
+    failAtStep: 0,
+    preferWasm: false,
+  });
+  assert.equal(crashed.ok, false);
+  assert.match(crashed.error ?? "", /simulated crash after durable step 0/);
+  assert.equal(host.tables.charges.length, 1);
+  const recovered = await runModule(ast, {
+    fn: "persist_charge",
+    args,
+    host,
+    idempotencyKey: "pay-crash",
+    preferWasm: false,
+  });
+  assert.equal(recovered.ok, true, recovered.error);
+  assert.equal(host.tables.charges.length, 2);
+});
+
+test("runtime connector domain mismatch is rejected", async () => {
+  const src = `mod t
+connector billing_api { domain billing }
+@mode(mem=own, fx=net, conc=async)
+fn post(cap billing: Domain, body: str) -> str {
+  %0 = net.post billing_api "https://evil.example/charge" body
+  ret %0
+}
+`;
+  const ast = parse(src).ast;
+  const result = await runModule(ast, {
+    fn: "post",
+    args: [{ t: "str", v: "hi" }],
+    preferWasm: false,
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /domain/);
+  assert.equal(result.host.net.length, 0);
+});
+
+test("policy retry recovers and circuit breaker opens", async () => {
+  const src = `mod t
+connector billing_api { domain billing }
+@mode(mem=own, fx=net, conc=async)
+@policy(timeout=5000, retry=2, circuit_breaker=2)
+fn post(cap billing: Domain, body: str) -> str {
+  %0 = net.post billing_api "https://billing/charge" body
+  ret %0
+}
+`;
+  assert.equal(checkSource(src).status, "ok", JSON.stringify(checkSource(src).diagnostics));
+  const ast = parse(src).ast;
+  let calls = 0;
+  const host = defaultHost();
+  const recovered = await runModule(ast, {
+    fn: "post",
+    args: [{ t: "str", v: "hi" }],
+    host,
+    preferWasm: false,
+    netHandler: () => {
+      calls++;
+      if (calls === 1) throw new Error("transient");
+      return { t: "str", v: "ok" };
+    },
+  });
+  assert.equal(recovered.ok, true, recovered.error);
+  assert.equal(calls, 2);
+
+  const failing = defaultHost();
+  const firstFail = await runModule(ast, {
+    fn: "post",
+    args: [{ t: "str", v: "hi" }],
+    host: failing,
+    preferWasm: false,
+    netHandler: () => { throw new Error("down"); },
+  });
+  assert.equal(firstFail.ok, false);
+  const secondFail = await runModule(ast, {
+    fn: "post",
+    args: [{ t: "str", v: "hi" }],
+    host: failing,
+    preferWasm: false,
+    netHandler: () => { throw new Error("down"); },
+  });
+  assert.equal(secondFail.ok, false);
+  let thirdCalls = 0;
+  const opened = await runModule(ast, {
+    fn: "post",
+    args: [{ t: "str", v: "hi" }],
+    host: failing,
+    preferWasm: false,
+    netHandler: () => {
+      thirdCalls++;
+      return { t: "str", v: "ok" };
+    },
+  });
+  assert.equal(opened.ok, false);
+  assert.match(opened.error ?? "", /circuit breaker open/);
+  assert.equal(thirdCalls, 0);
 });

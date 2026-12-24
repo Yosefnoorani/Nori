@@ -40,7 +40,7 @@ fn handle_charge(amount: f64) -> f64
 @mode(mem=own, fx=net, conc=async)
 fn call_billing(cap billing: Domain, body: str) -> str
 {
-  %0 = net.post billing_api "https://billing.example/v1/charges" body
+  %0 = net.post billing_api "https://billing/v1/charges" body
   ret %0
 }
 

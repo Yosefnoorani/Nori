@@ -1,4 +1,4 @@
-import type { FnNode, Instr, ModuleAst, Operand, QueryNode } from "./ast.js";
+import type { FnNode, Instr, ModuleAst, Operand, QueryNode, TypeNode } from "./ast.js";
 import { emitWasm, runWasmExport, wasmMagicOk } from "./wasm.js";
 import { evalStdlib, asList, asNums } from "./stdlib.js";
 import { isStdlibOp } from "./builtins.js";
@@ -17,12 +17,66 @@ export type RuntimeValue =
   | { t: "na" }
   | { t: "null" };
 
+export interface DurableJournal {
+  getStep(runKey: string, stepIdx: number): RuntimeValue | null;
+  setStep(runKey: string, stepIdx: number, value: RuntimeValue): void;
+  getCompleted(runKey: string): RuntimeValue | null;
+  setCompleted(runKey: string, value: RuntimeValue): void;
+}
+
+export class MemoryJournal implements DurableJournal {
+  private readonly steps = new Map<string, RuntimeValue>();
+  private readonly completed = new Map<string, RuntimeValue>();
+
+  getStep(runKey: string, stepIdx: number): RuntimeValue | null {
+    return this.steps.get(`${runKey}#${stepIdx}`) ?? null;
+  }
+
+  setStep(runKey: string, stepIdx: number, value: RuntimeValue): void {
+    this.steps.set(`${runKey}#${stepIdx}`, value);
+  }
+
+  getCompleted(runKey: string): RuntimeValue | null {
+    return this.completed.get(runKey) ?? null;
+  }
+
+  setCompleted(runKey: string, value: RuntimeValue): void {
+    this.completed.set(runKey, value);
+  }
+}
+
+export interface CircuitBreakerState {
+  failures: number;
+  open: boolean;
+}
+
+export interface NetRequest {
+  connector: string;
+  url: string;
+  body: string;
+}
+
 export interface HostState {
   tables: Record<string, Array<Record<string, RuntimeValue>>>;
   logs: string[];
   tenant: string;
   net: Array<{ connector: string; url: string; body: string }>;
   charges: number;
+  journal?: DurableJournal;
+  breakers?: Record<string, CircuitBreakerState>;
+  netHandler?: (req: NetRequest) => RuntimeValue;
+}
+
+export interface RunOptions {
+  fn?: string;
+  args?: RuntimeValue[];
+  host?: Partial<HostState>;
+  preferWasm?: boolean;
+  idempotencyKey?: string;
+  journal?: DurableJournal;
+  tenant?: string;
+  netHandler?: (req: NetRequest) => RuntimeValue;
+  failAtStep?: number;
 }
 
 export interface RunResult {
@@ -33,6 +87,27 @@ export interface RunResult {
   usedWasm: boolean;
   wasmMs: number | null;
   host: HostState;
+  replayed?: boolean;
+  journalSteps?: number;
+}
+
+interface DurableRun {
+  journal: DurableJournal;
+  runKey: string;
+  step: number;
+  failAtStep?: number;
+  replayed: boolean;
+}
+
+interface ExecCtx {
+  durable: DurableRun | null;
+  startedAt: number;
+}
+
+class RuntimeFault extends Error {
+  constructor(message: string, readonly transient: boolean) {
+    super(message);
+  }
 }
 
 function asNumber(v: RuntimeValue): number {
@@ -223,11 +298,158 @@ function netPayload(v: RuntimeValue): string {
   return JSON.stringify(v);
 }
 
+export function encodeRuntimeValue(v: RuntimeValue): string {
+  return JSON.stringify(v, (_k, val) => (typeof val === "bigint" ? { $nori_i64: val.toString() } : val));
+}
+
+export function decodeRuntimeValue(raw: string): RuntimeValue {
+  return JSON.parse(raw, (_k, val) => {
+    if (val && typeof val === "object" && "$nori_i64" in val) return BigInt((val as { $nori_i64: string }).$nori_i64);
+    return val;
+  }) as RuntimeValue;
+}
+
+function stableArgsKey(args: RuntimeValue[]): string {
+  return JSON.stringify(args, (_k, val) => (typeof val === "bigint" ? val.toString() : val));
+}
+
+function urlHostAllowed(url: string, domain: string): boolean {
+  if (!url.startsWith("http://") && !url.startsWith("https://")) return true;
+  try {
+    const host = new URL(url).hostname;
+    return host === domain || host.endsWith(`.${domain}`);
+  } catch {
+    return false;
+  }
+}
+
+function breakerOf(host: HostState, key: string): CircuitBreakerState {
+  if (!host.breakers) host.breakers = {};
+  const cur = host.breakers[key];
+  if (cur) return cur;
+  const created = { failures: 0, open: false };
+  host.breakers[key] = created;
+  return created;
+}
+
+export function resetCircuitBreakers(host: HostState): void {
+  host.breakers = {};
+}
+
+function assertCircuitClosed(host: HostState, key: string): void {
+  const b = breakerOf(host, key);
+  if (b.open) throw new RuntimeFault(`circuit breaker open for '${key}'`, false);
+}
+
+function recordSuccess(host: HostState, key: string): void {
+  const b = breakerOf(host, key);
+  b.failures = 0;
+  b.open = false;
+}
+
+function recordFailure(host: HostState, key: string, threshold: number): void {
+  const b = breakerOf(host, key);
+  b.failures += 1;
+  if (threshold > 0 && b.failures >= threshold) b.open = true;
+}
+
+function checkTimeout(fn: FnNode, ctx: ExecCtx): void {
+  const timeoutMs = fn.policy?.timeoutMs ?? 0;
+  if (timeoutMs > 0 && nowMs() - ctx.startedAt > timeoutMs) {
+    throw new RuntimeFault(`timeout after ${timeoutMs}ms in ${fn.name}`, true);
+  }
+}
+
+function withPolicy<T>(fn: FnNode, host: HostState, ctx: ExecCtx, keys: string[], execute: () => T): T {
+  const retries = fn.policy?.retry ?? 0;
+  const threshold = fn.policy?.circuitBreaker ?? 0;
+  for (const key of keys) assertCircuitClosed(host, key);
+  checkTimeout(fn, ctx);
+  let last: unknown = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const value = execute();
+      for (const key of keys) recordSuccess(host, key);
+      return value;
+    } catch (err) {
+      last = err;
+      const transient = err instanceof RuntimeFault ? err.transient : true;
+      if (!transient) throw err;
+      for (const key of keys) recordFailure(host, key, threshold);
+      const opened = keys.some((key) => breakerOf(host, key).open);
+      if (opened) throw new RuntimeFault(`circuit breaker open for '${keys[0]}'`, false);
+      if (attempt === retries) break;
+    }
+  }
+  throw last instanceof Error ? last : new Error(String(last));
+}
+
+function isDurableStep(op: string, iargs: Operand[], queries: Map<string, QueryNode>): boolean {
+  if (op === "net.post" || op === "ai.infer") return true;
+  if (op !== "db.query") return false;
+  const qn = iargs[0]?.kind === "name" ? iargs[0].name : "";
+  const q = queries.get(qn);
+  return !!q && (q.op === "insert" || q.op === "upsert");
+}
+
+function executeNetPost(
+  fn: FnNode,
+  mod: ModuleAst,
+  iargs: Operand[],
+  env: Map<string, RuntimeValue>,
+  ssa: Map<number, RuntimeValue>,
+  host: HostState,
+): RuntimeValue {
+  const connector = iargs[0]?.kind === "name" ? iargs[0].name : "unknown";
+  const url = resolve(iargs[1]!, env, ssa, host);
+  const body = iargs[2] ? resolve(iargs[2], env, ssa, host) : { t: "str" as const, v: "" };
+  const conn = mod.decls.find((d) => d.kind === "connector" && d.name === connector);
+  const allowSecrets = conn?.kind === "connector" ? conn.allowSecrets : false;
+  const domain = conn?.kind === "connector" ? conn.domain : "";
+  if ((valueHasSecret(url) || valueHasSecret(body)) && !allowSecrets) {
+    throw new RuntimeFault(`secret payload rejected for connector '${connector}'`, false);
+  }
+  const urlText = url.t === "str" || url.t === "secret" ? netPayload(url) : "";
+  const bodyText = body.t === "str" || body.t === "secret" ? netPayload(body) : JSON.stringify(body);
+  if (domain && !urlHostAllowed(urlText, domain)) {
+    throw new RuntimeFault(`connector '${connector}' domain '${domain}' rejected URL host`, false);
+  }
+  const req = { connector, url: urlText, body: bodyText };
+  let produced: RuntimeValue = { t: "str", v: "ok" };
+  if (host.netHandler) produced = host.netHandler(req);
+  host.net.push(req);
+  return produced.t === "str" || produced.t === "record" || produced.t === "result_ok" || produced.t === "result_err"
+    ? produced
+    : { t: "str", v: formatValue(produced) };
+}
+
+function runDurableStep(
+  ctx: ExecCtx,
+  execute: () => RuntimeValue,
+): RuntimeValue {
+  const durable = ctx.durable;
+  if (!durable) return execute();
+  const k = durable.step++;
+  const cached = durable.journal.getStep(durable.runKey, k);
+  if (cached) {
+    durable.replayed = true;
+    return cached;
+  }
+  const produced = execute();
+  durable.journal.setStep(durable.runKey, k, produced);
+  // Crash simulation happens after step k executes and persists, before step k+1.
+  if (durable.failAtStep === k) {
+    throw new RuntimeFault(`simulated crash after durable step ${k}`, false);
+  }
+  return produced;
+}
+
 function interpretFn(
   fn: FnNode,
   mod: ModuleAst,
   args: RuntimeValue[],
   host: HostState,
+  ctx: ExecCtx,
 ): RuntimeValue {
   const env = new Map<string, RuntimeValue>();
   const valueParams = fn.params.filter((p) => !p.cap);
@@ -243,6 +465,7 @@ function interpretFn(
   fn.body.forEach((ins, i) => { if (ins.kind === "label") labels.set(ins.name, i); });
   const queries = new Map(mod.decls.filter((d): d is QueryNode => d.kind === "query").map((q) => [q.name, q]));
   const fns = new Map(mod.decls.filter((d): d is FnNode => d.kind === "fn").map((f) => [f.name, f]));
+  const fnCtx: ExecCtx = { durable: ctx.durable, startedAt: nowMs() };
 
   let pc = 0;
   let steps = 0;
@@ -325,7 +548,7 @@ function interpretFn(
       const callee = fns.get(name);
       if (!callee) throw new Error(`unknown fn ${name}`);
       const cargs = iargs.slice(1).map((a) => resolve(a, env, ssa, host));
-      produced = interpretFn(callee, mod, cargs, host);
+      produced = interpretFn(callee, mod, cargs, host, ctx);
     } else if (op === "try") {
       const r = resolve(iargs[0]!, env, ssa, host);
       if (r.t === "result_err") throw new Error(r.v.t === "str" ? r.v.v : "error");
@@ -337,30 +560,23 @@ function interpretFn(
       produced = { t: "str", v: text };
     } else if (op === "net.post") {
       const connector = iargs[0]?.kind === "name" ? iargs[0].name : "unknown";
-      const url = resolve(iargs[1]!, env, ssa, host);
-      const body = iargs[2] ? resolve(iargs[2], env, ssa, host) : { t: "str" as const, v: "" };
-      const conn = mod.decls.find((d) => d.kind === "connector" && d.name === connector);
-      const allowSecrets = conn?.kind === "connector" ? conn.allowSecrets : false;
-      if ((valueHasSecret(url) || valueHasSecret(body)) && !allowSecrets) {
-        throw new Error(`secret payload rejected for connector '${connector}'`);
-      }
-      host.net.push({
-        connector,
-        url: url.t === "str" || url.t === "secret" ? netPayload(url) : "",
-        body: body.t === "str" || body.t === "secret" ? netPayload(body) : JSON.stringify(body),
-      });
-      produced = { t: "str", v: "ok" };
+      produced = runDurableStep(ctx, () => withPolicy(fn, host, fnCtx, [fn.name, connector], () => (
+        executeNetPost(fn, mod, iargs, env, ssa, host)
+      )));
     } else if (op === "db.query") {
       const qn = iargs[0]?.kind === "name" ? iargs[0].name : "";
       const q = queries.get(qn);
       if (!q) throw new Error(`unknown query ${qn}`);
       const qargs = iargs.slice(1).map((a) => resolve(a, env, ssa, host));
-      produced = queryRows(q, qargs, host);
+      const exec = () => withPolicy(fn, host, fnCtx, [fn.name], () => queryRows(q, qargs, host));
+      produced = isDurableStep(op, iargs, queries) ? runDurableStep(ctx, exec) : exec();
     } else if (op === "ai.infer") {
-      produced = { t: "record", v: { schema: { t: "str", v: schema ?? "" }, text: { t: "str", v: "inferred" } } };
+      produced = runDurableStep(ctx, () => withPolicy(fn, host, fnCtx, [fn.name], () => (
+        { t: "record", v: { schema: { t: "str", v: schema ?? "" }, text: { t: "str", v: "inferred" } } }
+      )));
     } else if (isStdlibOp(op)) {
       const rawNames = iargs.map((a) => a.kind === "name" ? a.name : "");
-      const vals = iargs.map((a, i) => {
+      const vals = iargs.map((a) => {
         if (a.kind === "name" && fns.has(a.name)) return { t: "str" as const, v: a.name };
         if (a.kind === "name" && queries.has(a.name)) return { t: "str" as const, v: a.name };
         return resolve(a, env, ssa, host);
@@ -369,7 +585,7 @@ function interpretFn(
         callFn: (name, cargs) => {
           const callee = fns.get(name);
           if (!callee) throw new Error(`unknown fn ${name}`);
-          return interpretFn(callee, mod, cargs, host);
+          return interpretFn(callee, mod, cargs, host, ctx);
         },
         queryBatch: (name, keys) => {
           const q = queries.get(name);
@@ -423,36 +639,96 @@ export function defaultHost(): HostState {
   };
 }
 
+function mergeHost(opts: RunOptions): HostState {
+  const base = defaultHost();
+  const partial = opts.host;
+  const host: HostState = partial
+    ? {
+        tables: partial.tables ?? base.tables,
+        logs: partial.logs ?? [],
+        tenant: partial.tenant ?? base.tenant,
+        net: partial.net ?? [],
+        charges: partial.charges ?? 0,
+      }
+    : base;
+  if (partial) {
+    // Reuse the caller-owned host object so journals and circuit breakers survive retries.
+    partial.tables = host.tables;
+    partial.logs = host.logs;
+    partial.tenant = host.tenant;
+    partial.net = host.net;
+    partial.charges = host.charges;
+  }
+  const target = (partial ?? host) as HostState;
+  target.tenant = opts.tenant ?? target.tenant;
+  if (partial?.journal) target.journal = partial.journal;
+  if (partial?.breakers) target.breakers = partial.breakers;
+  if (opts.journal) target.journal = opts.journal;
+  const handler = opts.netHandler ?? partial?.netHandler;
+  if (handler) target.netHandler = handler;
+  return target;
+}
+
+function defaultArgs(fn: FnNode): RuntimeValue[] {
+  return fn.params.filter((p) => !p.cap).map((p) => defaultArg(p.type));
+}
+
+function defaultArg(type: TypeNode): RuntimeValue {
+  if (type.kind === "prim" && type.name === "f64") return { t: "f64", v: 1 };
+  if (type.kind === "prim" && type.name === "i64") return { t: "i64", v: 1n };
+  if (type.kind === "prim" && type.name === "bool") return { t: "bool", v: true };
+  if (type.kind === "slice" && type.inner.kind === "prim" && type.inner.name === "str") {
+    return { t: "slice", v: [{ t: "str", v: "a" }, { t: "str", v: "b" }] };
+  }
+  if (type.kind === "slice") return { t: "slice_f64", v: [1, 2, 3, 4] };
+  if (type.kind === "named" && type.name === "frame") {
+    return { t: "slice", v: [
+      { t: "record", v: { region: { t: "str", v: "west" }, amount: { t: "f64", v: 10 } } },
+      { t: "record", v: { region: { t: "str", v: "east" }, amount: { t: "f64", v: 4 } } },
+    ] };
+  }
+  if (type.kind === "result") return { t: "result_ok", v: { t: "f64", v: 1 } };
+  if (type.kind === "secret") return { t: "secret", v: { t: "str", v: "s3cr3t" } };
+  return { t: "str", v: "x" };
+}
+
 export async function runModule(
   mod: ModuleAst,
-  opts: { fn?: string; args?: RuntimeValue[]; host?: HostState; preferWasm?: boolean } = {},
+  opts: RunOptions = {},
 ): Promise<RunResult> {
-  const host = opts.host ?? defaultHost();
+  const host = mergeHost(opts);
   const fns = mod.decls.filter((d): d is FnNode => d.kind === "fn");
   const fn = (opts.fn ? fns.find((f) => f.name === opts.fn) : fns[0]) ?? null;
   if (!fn) {
     return { ok: false, value: null, error: "no function to run", logs: host.logs, usedWasm: false, wasmMs: null, host };
   }
-  const args = opts.args ?? fn.params.filter((p) => !p.cap).map((p) => {
-    if (p.type.kind === "prim" && p.type.name === "f64") return { t: "f64" as const, v: 1 };
-    if (p.type.kind === "prim" && p.type.name === "i64") return { t: "i64" as const, v: 1n };
-    if (p.type.kind === "prim" && p.type.name === "bool") return { t: "bool" as const, v: true };
-    if (p.type.kind === "slice" && p.type.inner.kind === "prim" && p.type.inner.name === "str") {
-      return { t: "slice" as const, v: [{ t: "str" as const, v: "a" }, { t: "str" as const, v: "b" }] };
-    }
-    if (p.type.kind === "slice") return { t: "slice_f64" as const, v: [1, 2, 3, 4] };
-    if (p.type.kind === "named" && p.type.name === "frame") {
-      return { t: "slice" as const, v: [
-        { t: "record" as const, v: { region: { t: "str" as const, v: "west" }, amount: { t: "f64" as const, v: 10 } } },
-        { t: "record" as const, v: { region: { t: "str" as const, v: "east" }, amount: { t: "f64" as const, v: 4 } } },
-      ] };
-    }
-    if (p.type.kind === "result") return { t: "result_ok" as const, v: { t: "f64" as const, v: 1 } };
-    if (p.type.kind === "secret") return { t: "secret" as const, v: { t: "str" as const, v: "s3cr3t" } };
-    return { t: "str" as const, v: "x" };
-  });
+  const args = opts.args ?? defaultArgs(fn);
+  const journaling = fn.durable && (!!opts.journal || !!opts.idempotencyKey || !!host.journal);
+  if (journaling && !host.journal) host.journal = new MemoryJournal();
 
-  const preferWasm = opts.preferWasm !== false;
+  let durable: DurableRun | null = null;
+  if (journaling && host.journal) {
+    const idem = opts.idempotencyKey ?? stableArgsKey(args);
+    const runKey = `${host.tenant}:${fn.name}:${idem}`;
+    const completed = host.journal.getCompleted(runKey);
+    if (completed) {
+      return {
+        ok: true,
+        value: completed,
+        error: null,
+        logs: host.logs,
+        usedWasm: false,
+        wasmMs: null,
+        host,
+        replayed: true,
+        journalSteps: 0,
+      };
+    }
+    durable = { journal: host.journal, runKey, step: 0, replayed: false };
+    if (opts.failAtStep !== undefined) durable.failAtStep = opts.failAtStep;
+  }
+
+  const preferWasm = opts.preferWasm !== false && !journaling;
   if (preferWasm) {
     try {
       const wasm = emitWasm(mod);
@@ -485,10 +761,37 @@ export async function runModule(
   }
 
   try {
-    const value = interpretFn(fn, mod, args, host);
-    return { ok: true, value, error: null, logs: host.logs, usedWasm: false, wasmMs: null, host };
+    const value = interpretFn(fn, mod, args, host, { durable, startedAt: nowMs() });
+    if (durable) durable.journal.setCompleted(durable.runKey, value);
+    const result: RunResult = {
+      ok: true,
+      value,
+      error: null,
+      logs: host.logs,
+      usedWasm: false,
+      wasmMs: null,
+      host,
+    };
+    if (durable) {
+      result.replayed = durable.replayed;
+      result.journalSteps = durable.step;
+    }
+    return result;
   } catch (err) {
-    return { ok: false, value: null, error: err instanceof Error ? err.message : String(err), logs: host.logs, usedWasm: false, wasmMs: null, host };
+    const result: RunResult = {
+      ok: false,
+      value: null,
+      error: err instanceof Error ? err.message : String(err),
+      logs: host.logs,
+      usedWasm: false,
+      wasmMs: null,
+      host,
+    };
+    if (durable) {
+      result.replayed = durable.replayed;
+      result.journalSteps = durable.step;
+    }
+    return result;
   }
 }
 

@@ -15,6 +15,7 @@ import {
   runModule,
   runSim,
 } from "@nori/core";
+import { SqliteRuntimeHost, startServer } from "./host.js";
 
 function usage(): never {
   console.error(`nori <command> [args]
@@ -22,7 +23,8 @@ function usage(): never {
 Commands:
   check <file.nori> [--json]
   build <file.nori> [-o out.nrb]
-  run <file.nori> [--fn name]
+  run <file.nori> [--fn name] [--db path] [--tenant id] [--idempotency-key key]
+  serve <file.nori> [--port 3000] [--db ./nori.db]
   sim <file.nori>
   view <file.nori>
   bench
@@ -86,19 +88,53 @@ async function main(argv: string[]): Promise<void> {
     if (!file) usage();
     const fnFlag = argv.indexOf("--fn");
     const fn = fnFlag >= 0 ? argv[fnFlag + 1] : undefined;
+    const dbFlag = argv.indexOf("--db");
+    const dbPath = dbFlag >= 0 ? argv[dbFlag + 1] : undefined;
+    const tenantFlag = argv.indexOf("--tenant");
+    const tenant = tenantFlag >= 0 ? argv[tenantFlag + 1] : undefined;
+    const idemFlag = argv.indexOf("--idempotency-key");
+    const idempotencyKey = idemFlag >= 0 ? argv[idemFlag + 1] : undefined;
     const parsed = parse(read(file));
     if (!parsed.ast) {
       console.error(JSON.stringify(parsed.diagnostics, null, 2));
       process.exit(1);
     }
-    const result = await runModule(parsed.ast, fn ? { fn } : {});
+    const store = dbPath ? new SqliteRuntimeHost(resolve(dbPath)) : null;
+    const runOpts: Parameters<typeof runModule>[1] = {};
+    if (fn) runOpts.fn = fn;
+    if (tenant) runOpts.tenant = tenant;
+    if (idempotencyKey) runOpts.idempotencyKey = idempotencyKey;
+    if (store) {
+      runOpts.host = store.hostState(parsed.ast, tenant ?? "default");
+      runOpts.journal = store.journal;
+      runOpts.preferWasm = false;
+    }
+    const result = await runModule(parsed.ast, runOpts);
+    if (store) {
+      store.flush(result.host);
+      store.close();
+    }
     if (!result.ok) {
       console.error(result.error);
       process.exit(1);
     }
     console.log(formatValue(result.value));
+    if (result.replayed) console.error("replayed");
     if (result.usedWasm) console.error(`wasm ${result.wasmMs?.toFixed(3)}ms`);
     for (const line of result.logs) console.error(`log ${line}`);
+    return;
+  }
+
+  if (cmd === "serve") {
+    const file = argv[1];
+    if (!file) usage();
+    const portFlag = argv.indexOf("--port");
+    const port = portFlag >= 0 ? Number(argv[portFlag + 1]) : 3000;
+    const dbFlag = argv.indexOf("--db");
+    const dbPath = dbFlag >= 0 ? argv[dbFlag + 1] : "./nori.db";
+    if (!dbPath) usage();
+    const handle = await startServer({ file, port, dbPath });
+    console.log(`serving ${file} on http://${handle.host}:${handle.port} db=${handle.dbPath}`);
     return;
   }
 
