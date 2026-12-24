@@ -323,9 +323,11 @@ fn uni() -> str {
   assert.equal(parsed.diagnostics.length, 0, JSON.stringify(parsed.diagnostics));
   const ast = parsed.ast;
   const got = await runModule(ast, { fn: "get", preferWasm: false, args: [{ t: "slice_f64", v: [1, 2] }] });
-  assert.equal(got.ok, true, got.error);
+  assert.equal(got.ok, false);
+  assert.match(got.error ?? "", /out of bounds/);
   const empty = await runModule(ast, { fn: "get", preferWasm: false, args: [{ t: "slice_f64", v: [] }] });
-  assert.equal(empty.ok, true, empty.error);
+  assert.equal(empty.ok, false);
+  assert.match(empty.error ?? "", /out of bounds/);
   const js = await runModule(ast, { fn: "badjson", preferWasm: false });
   assert.equal(js.ok, true, js.error);
   assert.equal(js.value.v, "fallback");

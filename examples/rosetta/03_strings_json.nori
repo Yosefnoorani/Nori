@@ -38,7 +38,7 @@ fn regex_match(s: str) -> bool
 }
 
 @mode(mem=own, fx=pure, conc=async)
-fn json_parse(s: str) -> str
+fn json_parse(s: str) -> result<str, str>
 {
   %0 = json.parse s
   ret %0
@@ -73,7 +73,7 @@ fn b64_encode(s: str) -> str
 }
 
 @mode(mem=own, fx=pure, conc=async)
-fn b64_decode(s: str) -> str
+fn b64_decode(s: str) -> result<str, str>
 {
   %0 = str.base64_decode s
   ret %0

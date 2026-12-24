@@ -6,11 +6,14 @@ import { sha256Hex } from "./sha256.js";
 const TEXT_ENCODER = new TextEncoder();
 const NUMERIC_OPS = new Set([
   "add.f64", "sub.f64", "mul.f64", "div.f64",
-  "add.i64", "sub.i64", "mul.i64",
-  "lt.f64", "gt.f64", "eq.i64", "fold.add.f64",
+  "add.i64", "sub.i64", "mul.i64", "div.i64", "rem.i64",
+  "lt.f64", "gt.f64", "lt.i64", "gt.i64", "eq.i64",
+  "fold.add.f64", "phi", "call",
 ]);
 
 const WASM_MAGIC = Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00);
+const WASM_MAX_CALL_DEPTH = 256;
+const WASM_FUEL = 100_000;
 
 const VT = { i32: 0x7f, i64: 0x7e, f64: 0x7c } as const;
 
@@ -24,6 +27,18 @@ export interface WasmExport {
 export interface WasmModule {
   bytes: Uint8Array;
   exports: WasmExport[];
+  wasmSkipped: Record<string, string>;
+}
+
+interface CompileCtx {
+  funcIndex: Map<string, number>;
+  exports: Map<string, WasmExport>;
+}
+
+interface PhiNode {
+  dest: number;
+  args: Operand[];
+  pc: number;
 }
 
 function section(id: number, payload: Uint8Array): Uint8Array {
@@ -59,15 +74,18 @@ function nameBytes(name: string): Uint8Array {
   return w.finish();
 }
 
-function isWasmFn(fn: FnNode): WasmExport | null {
+function wasmShape(fn: FnNode): WasmExport | string {
   for (const ins of fn.body) {
-    if (ins.kind === "assign" && !NUMERIC_OPS.has(ins.op)) return null;
-    if (ins.kind === "side" || ins.kind === "br") return null;
+    if (ins.kind === "assign" && !NUMERIC_OPS.has(ins.op)) return `unsupported op ${ins.op}`;
+    if (ins.kind === "side") return `side effect ${ins.op}`;
+    if (ins.kind === "assign" && ins.op === "phi" && (ins.args.length < 1 || ins.args.length > 2)) {
+      return "phi arity must be 1 or 2";
+    }
   }
   const hasFold = fn.body.some((i) => i.kind === "assign" && i.op === "fold.add.f64");
   const valueParams = fn.params.filter((p) => !p.cap);
   if (hasFold) {
-    if (fn.ret.kind !== "prim" || fn.ret.name !== "f64") return null;
+    if (fn.ret.kind !== "prim" || fn.ret.name !== "f64") return "fold requires f64 return";
     return { name: fn.name, params: ["i32", "i32"], result: "f64", kind: "fold" };
   }
   const params: Array<"i32" | "i64" | "f64"> = [];
@@ -75,14 +93,64 @@ function isWasmFn(fn: FnNode): WasmExport | null {
     if (p.type.kind === "prim" && p.type.name === "f64") params.push("f64");
     else if (p.type.kind === "prim" && p.type.name === "i64") params.push("i64");
     else if (p.type.kind === "prim" && p.type.name === "bool") params.push("i32");
-    else return null;
+    else return `unsupported parameter type on ${p.name}`;
   }
   let result: WasmExport["result"] = null;
   if (fn.ret.kind === "prim" && fn.ret.name === "f64") result = "f64";
   else if (fn.ret.kind === "prim" && fn.ret.name === "i64") result = "i64";
   else if (fn.ret.kind === "prim" && fn.ret.name === "bool") result = "i32";
-  else return null;
+  else return "unsupported return type";
   return { name: fn.name, params, result, kind: "numeric" };
+}
+
+function callSkipReason(fn: FnNode, eligible: Map<string, WasmExport>, known: Set<string>): string | null {
+  for (const ins of fn.body) {
+    if (ins.kind !== "assign" || ins.op !== "call") continue;
+    const callee = ins.args[0]?.kind === "name" ? ins.args[0].name : "";
+    if (!callee) return "call is missing a callee name";
+    if (!known.has(callee)) return `call to unknown function ${callee}`;
+    if (!eligible.has(callee)) return `call to non-Wasm function ${callee}`;
+    const exp = eligible.get(callee)!;
+    if (ins.args.length - 1 !== exp.params.length) return `call to ${callee} has mismatched arity`;
+  }
+  return null;
+}
+
+function analyzeWasm(mod: ModuleAst): { eligible: Map<string, WasmExport>; skipped: Record<string, string> } {
+  const fns = mod.decls.filter((d): d is FnNode => d.kind === "fn");
+  const known = new Set(fns.map((f) => f.name));
+  const shapes = new Map<string, WasmExport | string>();
+  for (const fn of fns) shapes.set(fn.name, wasmShape(fn));
+
+  const eligible = new Map<string, WasmExport>();
+  for (const fn of fns) {
+    const shape = shapes.get(fn.name)!;
+    if (typeof shape !== "string" && !fn.body.some((ins) => ins.kind === "assign" && ins.op === "call")) {
+      eligible.set(fn.name, shape);
+    }
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const fn of fns) {
+      if (eligible.has(fn.name)) continue;
+      const shape = shapes.get(fn.name)!;
+      if (typeof shape === "string") continue;
+      if (callSkipReason(fn, eligible, known) === null) {
+        eligible.set(fn.name, shape);
+        changed = true;
+      }
+    }
+  }
+
+  const skipped: Record<string, string> = {};
+  for (const fn of fns) {
+    if (eligible.has(fn.name)) continue;
+    const shape = shapes.get(fn.name)!;
+    skipped[fn.name] = typeof shape === "string" ? shape : (callSkipReason(fn, eligible, known) ?? "not Wasm-eligible");
+  }
+  return { eligible, skipped };
 }
 
 class Code {
@@ -93,10 +161,12 @@ class Code {
   sleb(v: number) { this.w.sleb(v); }
   localGet(i: number) { this.u8(0x20); this.uleb(i); }
   localSet(i: number) { this.u8(0x21); this.uleb(i); }
+  globalGet(i: number) { this.u8(0x23); this.uleb(i); }
+  globalSet(i: number) { this.u8(0x24); this.uleb(i); }
+  call(i: number) { this.u8(0x10); this.uleb(i); }
   i32Const(v: number) { this.u8(0x41); this.bytes(encodeSleb128(v)); }
   i64Const(v: bigint) {
     this.u8(0x42);
-    // signed LEB128 for i64
     let n = v;
     const out: number[] = [];
     let more = true;
@@ -125,6 +195,7 @@ interface Locals {
   ssaType: Map<number, "i32" | "i64" | "f64">;
   next: number;
   extra: Array<"i32" | "i64" | "f64">;
+  phiTemp: Map<number, number>;
 }
 
 function operandType(op: Operand, fn: FnNode, locals: Locals): "i32" | "i64" | "f64" {
@@ -153,7 +224,6 @@ function emitOperand(code: Code, op: Operand, fn: FnNode, locals: Locals, export
   }
   if (op.kind === "name") {
     if (exportInfo.kind === "fold") {
-      // slice name maps to ptr/len params 0 and 1; fold handles this itself
       code.i32Const(0);
       return;
     }
@@ -167,7 +237,7 @@ function emitOperand(code: Code, op: Operand, fn: FnNode, locals: Locals, export
 }
 
 function parseSimpleContract(expr: string): { left: string; op: string; right: string } | null {
-  const m = expr.trim().match(/^([A-Za-z0-9_.]+)\s*(>=|<=|>|<|==)\s*([A-Za-z0-9_.+-]+)$/);
+  const m = expr.trim().match(/^([A-Za-z0-9_.]+)\s*(>=|<=|>|<|==|!=)\s*([A-Za-z0-9_.+-]+)$/);
   if (!m) return null;
   return { left: m[1]!, op: m[2]!, right: m[3]! };
 }
@@ -175,7 +245,7 @@ function parseSimpleContract(expr: string): { left: string; op: string; right: s
 function emitContractCheck(code: Code, fn: FnNode, expr: string, locals: Locals, exp: WasmExport, resultLocal: number | null): void {
   const parsed = parseSimpleContract(expr);
   if (!parsed) return;
-  const leftName = parsed.left === "result" ? null : parsed.left;
+  const leftName = parsed.left === "result" || parsed.left === "ret" ? null : parsed.left;
   if (leftName) {
     const valueParams = fn.params.filter((p) => !p.cap);
     const i = valueParams.findIndex((p) => p.name === leftName);
@@ -192,10 +262,11 @@ function emitContractCheck(code: Code, fn: FnNode, expr: string, locals: Locals,
     : exp.result === "i64";
   if (leftIsI64) {
     code.i64Const(BigInt(Math.trunc(rightNum)));
-    if (parsed.op === ">") code.u8(0x55); // i64.gt_s
+    if (parsed.op === ">") code.u8(0x55);
     else if (parsed.op === ">=") code.u8(0x59);
     else if (parsed.op === "<") code.u8(0x53);
     else if (parsed.op === "<=") code.u8(0x57);
+    else if (parsed.op === "!=") code.u8(0x52);
     else code.u8(0x51);
   } else {
     code.f64Const(rightNum);
@@ -203,25 +274,138 @@ function emitContractCheck(code: Code, fn: FnNode, expr: string, locals: Locals,
     else if (parsed.op === ">=") code.u8(0x66);
     else if (parsed.op === "<") code.u8(0x63);
     else if (parsed.op === "<=") code.u8(0x65);
+    else if (parsed.op === "!=") code.u8(0x62);
     else code.u8(0x61);
   }
-  code.u8(0x45); // i32.eqz
-  code.u8(0x04); // if
+  code.u8(0x45);
+  code.u8(0x04);
   code.u8(0x40);
-  code.u8(0x00); // unreachable
-  code.u8(0x0b); // end
+  code.u8(0x00);
+  code.u8(0x0b);
   void locals;
 }
 
-function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
+function phiGroups(fn: FnNode): Map<number, PhiNode[]> {
+  const groups = new Map<number, PhiNode[]>();
+  fn.body.forEach((ins, pc) => {
+    if (ins.kind !== "label") return;
+    const phis: PhiNode[] = [];
+    for (let i = pc + 1; i < fn.body.length; i++) {
+      const next = fn.body[i]!;
+      if (next.kind !== "assign" || next.op !== "phi") break;
+      phis.push({ dest: next.dest, args: next.args, pc: i });
+    }
+    if (phis.length) groups.set(pc, phis);
+  });
+  return groups;
+}
+
+function operandLocal(op: Operand, fn: FnNode, locals: Locals, exp: WasmExport): number | undefined {
+  if (op.kind === "ssa") return locals.ssaIndex.get(op.index);
+  if (op.kind === "name" && exp.kind !== "fold") {
+    const valueParams = fn.params.filter((p) => !p.cap);
+    const i = valueParams.findIndex((p) => p.name === op.name);
+    return i >= 0 ? i : undefined;
+  }
+  return undefined;
+}
+
+function emitPhiCopies(
+  code: Code,
+  fn: FnNode,
+  locals: Locals,
+  exp: WasmExport,
+  groups: Map<number, PhiNode[]>,
+  labelPc: number,
+  predPc: number | "entry",
+): void {
+  const phis = groups.get(labelPc);
+  if (!phis?.length) return;
+  const useSecond = predPc !== "entry" && predPc > labelPc;
+  const copies = phis.map((phi) => {
+    const src = phi.args[useSecond ? Math.min(1, phi.args.length - 1) : 0]!;
+    const dest = locals.ssaIndex.get(phi.dest);
+    if (dest === undefined) throw new Error(`wasm: missing phi %${phi.dest}`);
+    return { dest, src, temp: locals.phiTemp.get(phi.dest)! };
+  });
+  const dests = new Set(copies.map((c) => c.dest));
+  const needsTemp = copies.some((copy) => {
+    const srcLocal = operandLocal(copy.src, fn, locals, exp);
+    return srcLocal !== undefined && dests.has(srcLocal) && copies.some((other) => other.dest === srcLocal);
+  });
+  if (!needsTemp) {
+    for (const copy of copies) {
+      emitOperand(code, copy.src, fn, locals, exp);
+      code.localSet(copy.dest);
+    }
+    return;
+  }
+  for (const copy of copies) {
+    emitOperand(code, copy.src, fn, locals, exp);
+    code.localSet(copy.temp);
+  }
+  for (const copy of copies) {
+    code.localGet(copy.temp);
+    code.localSet(copy.dest);
+  }
+}
+
+function emitDepthEnter(code: Code): void {
+  code.globalGet(0);
+  code.i32Const(1);
+  code.u8(0x6a);
+  code.globalSet(0);
+  code.globalGet(0);
+  code.i32Const(WASM_MAX_CALL_DEPTH);
+  code.u8(0x4a); // i32.gt_s
+  code.u8(0x04);
+  code.u8(0x40);
+  code.u8(0x00);
+  code.u8(0x0b);
+}
+
+function emitDepthLeave(code: Code): void {
+  code.globalGet(0);
+  code.i32Const(1);
+  code.u8(0x6b);
+  code.globalSet(0);
+}
+
+function inferAssignType(
+  ins: Extract<Instr, { kind: "assign" }>,
+  fn: FnNode,
+  locals: Locals,
+  ctx: CompileCtx,
+): "i32" | "i64" | "f64" {
+  if (ins.op === "phi") {
+    const known = ins.args.map((a) => {
+      if (a.kind === "ssa" && !locals.ssaType.has(a.index)) return null;
+      return operandType(a, fn, locals);
+    }).find((t) => t !== null);
+    return known ?? "i64";
+  }
+  if (ins.op === "call") {
+    const callee = ins.args[0]?.kind === "name" ? ins.args[0].name : "";
+    const exp = ctx.exports.get(callee);
+    if (exp?.result === "i32") return "i32";
+    if (exp?.result === "i64") return "i64";
+    return "f64";
+  }
+  if (ins.op === "lt.i64" || ins.op === "gt.i64" || ins.op === "eq.i64" || ins.op === "lt.f64" || ins.op === "gt.f64") return "i32";
+  if (ins.op.endsWith(".i64") || ins.op === "mul.i64") return "i64";
+  if (ins.op === "fold.add.f64") return "f64";
+  return "f64";
+}
+
+function compileFn(fn: FnNode, exp: WasmExport, ctx: CompileCtx): Uint8Array {
   const code = new Code();
-  const valueParams = fn.params.filter((p) => !p.cap);
   const locals: Locals = {
     paramCount: exp.params.length,
     ssaIndex: new Map(),
     ssaType: new Map(),
     next: exp.params.length,
     extra: [],
+    phiTemp: new Map(),
   };
 
   const allocLocal = (ssa: number, ty: "i32" | "i64" | "f64") => {
@@ -231,18 +415,32 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
     locals.next++;
   };
 
-  // Pre-allocate SSA locals
+  const pending = fn.body.filter((ins): ins is Extract<Instr, { kind: "assign" }> => ins.kind === "assign");
+  let progressed = true;
+  while (pending.length && progressed) {
+    progressed = false;
+    for (let i = 0; i < pending.length; ) {
+      const ins = pending[i]!;
+      if (ins.op === "phi" && ins.args.some((a) => a.kind === "ssa" && !locals.ssaType.has(a.index) && pending.some((p) => p.dest === a.index))) {
+        i++;
+        continue;
+      }
+      allocLocal(ins.dest, inferAssignType(ins, fn, locals, ctx));
+      pending.splice(i, 1);
+      progressed = true;
+    }
+  }
+  for (const ins of pending) allocLocal(ins.dest, inferAssignType(ins, fn, locals, ctx));
+
   for (const ins of fn.body) {
-    if (ins.kind === "assign") {
-      let ty: "i32" | "i64" | "f64" = "f64";
-      if (ins.op.endsWith(".i64") || ins.op === "mul.i64") ty = ins.op === "eq.i64" ? "i32" : "i64";
-      if (ins.op === "lt.f64" || ins.op === "gt.f64" || ins.op === "eq.i64") ty = "i32";
-      if (ins.op === "fold.add.f64") ty = "f64";
-      allocLocal(ins.dest, ty);
+    if (ins.kind === "assign" && ins.op === "phi") {
+      const ty = locals.ssaType.get(ins.dest) ?? "i64";
+      locals.phiTemp.set(ins.dest, locals.next);
+      locals.extra.push(ty);
+      locals.next++;
     }
   }
 
-  // scratch locals for fold / pc
   const pcLocal = locals.next++;
   locals.extra.push("i32");
   const accLocal = locals.next++;
@@ -254,7 +452,6 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
   const fuelLocal = locals.next++;
   locals.extra.push("i32");
 
-  // locals encoding
   const groups: Array<{ count: number; ty: number }> = [];
   for (const ty of locals.extra) {
     const codeTy = VT[ty];
@@ -263,36 +460,39 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
     else groups.push({ count: 1, ty: codeTy });
   }
 
-  // Tier-3 @pre guards
+  emitDepthEnter(code);
+
   for (const c of fn.contracts) {
     if (c.kind === "pre") emitContractCheck(code, fn, c.expr, locals, exp, null);
   }
 
   const labels = new Map<string, number>();
   fn.body.forEach((ins, i) => { if (ins.kind === "label") labels.set(ins.name, i); });
+  const phis = phiGroups(fn);
 
-  // PC dispatch loop for general control flow. Fuel stops runaway br_if loops.
+  if (fn.body[0]?.kind === "label") emitPhiCopies(code, fn, locals, exp, phis, 0, "entry");
+
   code.i32Const(0);
   code.localSet(pcLocal);
-  code.i32Const(100_000);
+  code.i32Const(WASM_FUEL);
   code.localSet(fuelLocal);
-  code.u8(0x02); code.u8(0x40); // block
-  code.u8(0x03); code.u8(0x40); // loop
+  code.u8(0x02); code.u8(0x40);
+  code.u8(0x03); code.u8(0x40);
   code.localGet(fuelLocal);
-  code.u8(0x45); // i32.eqz
-  code.u8(0x04); code.u8(0x40); // if fuel == 0
-  code.u8(0x00); // unreachable
+  code.u8(0x45);
+  code.u8(0x04); code.u8(0x40);
+  code.u8(0x00);
   code.u8(0x0b);
   code.localGet(fuelLocal);
   code.i32Const(1);
-  code.u8(0x6b); // i32.sub
+  code.u8(0x6b);
   code.localSet(fuelLocal);
 
   const emitPcEq = (pc: number) => {
     code.localGet(pcLocal);
     code.i32Const(pc);
-    code.u8(0x46); // i32.eq
-    code.u8(0x04); code.u8(0x40); // if
+    code.u8(0x46);
+    code.u8(0x04); code.u8(0x40);
   };
 
   const setPc = (pc: number) => {
@@ -300,11 +500,23 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
     code.localSet(pcLocal);
   };
 
+  const fallthrough = (pc: number) => {
+    const next = pc + 1;
+    if (fn.body[next]?.kind === "label") emitPhiCopies(code, fn, locals, exp, phis, next, pc);
+    setPc(next);
+  };
+
+  const jump = (pc: number, target: number) => {
+    if (fn.body[target]?.kind === "label") emitPhiCopies(code, fn, locals, exp, phis, target, pc);
+    setPc(target);
+  };
+
   fn.body.forEach((ins: Instr, pc) => {
     emitPcEq(pc);
     if (ins.kind === "assign") {
-      if (ins.op === "fold.add.f64") {
-        // acc = 0; idx = 0; loop while idx < len: acc += load(ptr + idx*8)
+      if (ins.op === "phi") {
+        fallthrough(pc);
+      } else if (ins.op === "fold.add.f64") {
         code.f64Const(0);
         code.localSet(accLocal);
         code.i32Const(0);
@@ -312,27 +524,36 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
         code.u8(0x02); code.u8(0x40);
         code.u8(0x03); code.u8(0x40);
         code.localGet(idxLocal);
-        code.localGet(1); // len
-        code.u8(0x4f); // i32.ge_u
-        code.u8(0x0d); code.uleb(1); // br_if 1 (exit inner block)
-        code.localGet(0); // ptr
+        code.localGet(1);
+        code.u8(0x4f);
+        code.u8(0x0d); code.uleb(1);
+        code.localGet(0);
         code.localGet(idxLocal);
         code.i32Const(8);
-        code.u8(0x6c); // i32.mul
-        code.u8(0x6a); // i32.add
-        code.u8(0x2b); code.uleb(3); code.uleb(0); // f64.load align=3 offset=0
+        code.u8(0x6c);
+        code.u8(0x6a);
+        code.u8(0x2b); code.uleb(3); code.uleb(0);
         code.localGet(accLocal);
-        code.u8(0xa0); // f64.add
+        code.u8(0xa0);
         code.localSet(accLocal);
         code.localGet(idxLocal);
         code.i32Const(1);
         code.u8(0x6a);
         code.localSet(idxLocal);
-        code.u8(0x0c); code.uleb(0); // br loop
-        code.u8(0x0b); // end loop
-        code.u8(0x0b); // end block
+        code.u8(0x0c); code.uleb(0);
+        code.u8(0x0b);
+        code.u8(0x0b);
         code.localGet(accLocal);
         code.localSet(locals.ssaIndex.get(ins.dest)!);
+        fallthrough(pc);
+      } else if (ins.op === "call") {
+        const callee = ins.args[0]?.kind === "name" ? ins.args[0].name : "";
+        const idx = ctx.funcIndex.get(callee);
+        if (idx === undefined) throw new Error(`wasm: missing callee ${callee}`);
+        for (const arg of ins.args.slice(1)) emitOperand(code, arg, fn, locals, exp);
+        code.call(idx);
+        code.localSet(locals.ssaIndex.get(ins.dest)!);
+        fallthrough(pc);
       } else {
         const a = ins.args[0];
         const b = ins.args[1];
@@ -348,22 +569,30 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
           case "add.i64": code.u8(0x7c); break;
           case "sub.i64": code.u8(0x7d); break;
           case "mul.i64": code.u8(0x7e); break;
+          case "div.i64": code.u8(0x7f); break;
+          case "rem.i64": code.u8(0x81); break;
+          case "lt.i64": code.u8(0x53); break;
+          case "gt.i64": code.u8(0x55); break;
           case "eq.i64": code.u8(0x51); break;
           default: throw new Error(`wasm: unsupported op ${ins.op}`);
         }
         code.localSet(locals.ssaIndex.get(ins.dest)!);
+        fallthrough(pc);
       }
-      setPc(pc + 1);
     } else if (ins.kind === "label") {
-      setPc(pc + 1);
+      fallthrough(pc);
+    } else if (ins.kind === "br") {
+      const target = labels.get(ins.target);
+      if (target === undefined) throw new Error(`wasm: missing label ${ins.target}`);
+      jump(pc, target);
     } else if (ins.kind === "br_if") {
       emitOperand(code, ins.cond, fn, locals, exp);
       const target = labels.get(ins.target);
       if (target === undefined) throw new Error(`wasm: missing label ${ins.target}`);
-      code.u8(0x04); code.u8(0x40); // if cond
-      setPc(target);
-      code.u8(0x05); // else
-      setPc(pc + 1);
+      code.u8(0x04); code.u8(0x40);
+      jump(pc, target);
+      code.u8(0x05);
+      fallthrough(pc);
       code.u8(0x0b);
     } else if (ins.kind === "ret") {
       if (ins.value) {
@@ -373,27 +602,28 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
       for (const c of fn.contracts) {
         if (c.kind === "post") emitContractCheck(code, fn, c.expr, locals, exp, resultLocal);
       }
+      emitDepthLeave(code);
       if (exp.result) code.localGet(resultLocal);
-      code.u8(0x0f); // return
+      code.u8(0x0f);
     }
-    code.u8(0x0b); // end if pc==
+    code.u8(0x0b);
   });
 
-  // if pc ran off the end, return default
   code.localGet(pcLocal);
   code.i32Const(fn.body.length);
   code.u8(0x4f);
-  code.u8(0x0d); code.uleb(1); // br_if exit block
-  code.u8(0x0c); code.uleb(0); // continue loop
-  code.u8(0x0b); // end loop
-  code.u8(0x0b); // end block
+  code.u8(0x0d); code.uleb(1);
+  code.u8(0x0c); code.uleb(0);
+  code.u8(0x0b);
+  code.u8(0x0b);
 
+  emitDepthLeave(code);
   if (exp.result) {
     if (exp.result === "f64") code.f64Const(0);
     else if (exp.result === "i64") code.i64Const(0n);
     else code.i32Const(0);
   }
-  code.u8(0x0b); // end function
+  code.u8(0x0b);
 
   const body = code.finish();
   const lw = new ByteWriter();
@@ -407,24 +637,29 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
   const out = new ByteWriter();
   out.uleb(payload.length);
   out.bytes(payload);
-  void valueParams;
   void encodeUleb128;
   return out.finish();
 }
 
 export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModule {
   const fns = mod.decls.filter((d): d is FnNode => d.kind === "fn");
+  const { eligible, skipped } = analyzeWasm(mod);
   const compiled: Array<{ fn: FnNode; exp: WasmExport; code: Uint8Array }> = [];
-  for (const fn of fns) {
+  const ordered = fns.filter((fn) => eligible.has(fn.name));
+  const funcIndex = new Map(ordered.map((fn, i) => [fn.name, i]));
+  const moduleHasCalls = fns.some((fn) => fn.body.some((ins) => ins.kind === "assign" && ins.op === "call"));
+  const ctx: CompileCtx = { funcIndex, exports: eligible };
+
+  for (const fn of ordered) {
+    const exp = eligible.get(fn.name)!;
     const prev = cache?.functions.get(fn.name);
     const primed = Boolean(prev && prev.nrbPayload.length > 0);
     const sourceHash = cache ? (primed ? prev!.hash : sha256Hex(fn.source)) : "";
-    if (prev?.wasmReady && prev.hash === sourceHash) {
-      if (prev.wasmExport && prev.wasmCode) compiled.push({ fn, exp: prev.wasmExport, code: prev.wasmCode });
+    if (!moduleHasCalls && prev?.wasmReady && prev.hash === sourceHash && prev.wasmExport && prev.wasmCode) {
+      compiled.push({ fn, exp: prev.wasmExport, code: prev.wasmCode });
       continue;
     }
-    const exp = isWasmFn(fn);
-    const code = exp ? compileFn(fn, exp) : null;
+    const code = compileFn(fn, exp, ctx);
     if (cache) {
       const entry = cache.functions.get(fn.name);
       if (entry) {
@@ -445,14 +680,35 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
         });
       }
     }
-    if (exp && code) compiled.push({ fn, exp, code });
+    compiled.push({ fn, exp, code });
+  }
+
+  for (const fn of fns) {
+    if (eligible.has(fn.name) || !cache) continue;
+    const prev = cache.functions.get(fn.name);
+    const sourceHash = prev?.nrbPayload.length ? prev.hash : sha256Hex(fn.source);
+    if (prev) {
+      prev.wasmReady = true;
+      prev.wasmCode = null;
+      prev.wasmExport = null;
+    } else {
+      cache.functions.set(fn.name, {
+        hash: sourceHash,
+        line: fn.line,
+        nrbPayload: new Uint8Array(),
+        nrbHashBytes: new Uint8Array(),
+        nrbHashHex: "",
+        wasmReady: true,
+        wasmCode: null,
+        wasmExport: null,
+      });
+    }
   }
 
   const types = compiled.map((c) => functype(
     c.exp.params.map((p) => VT[p]),
     c.exp.result ? [VT[c.exp.result]] : [],
   ));
-  // unique types by bytes
   const typeKeys: string[] = [];
   const typeIndex: number[] = [];
   const uniqueTypes: Uint8Array[] = [];
@@ -477,8 +733,18 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
   const memSec = section(5, (() => {
     const w = new ByteWriter();
     w.uleb(1);
-    w.u8(0x00); // no max
-    w.uleb(1); // 1 page
+    w.u8(0x00);
+    w.uleb(1);
+    return w.finish();
+  })());
+  const globSec = section(6, (() => {
+    const w = new ByteWriter();
+    w.uleb(1);
+    w.u8(0x7f);
+    w.u8(0x01);
+    w.u8(0x41);
+    w.u8(0x00);
+    w.u8(0x0b);
     return w.finish();
   })());
   const exportItems: Uint8Array[] = [];
@@ -505,13 +771,14 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
     out.bytes(typeSec);
     out.bytes(funcSec);
     out.bytes(memSec);
+    out.bytes(globSec);
     out.bytes(expSec);
     out.bytes(codeSec);
   } else {
-    // still emit a valid empty-ish module with memory
     const emptyType = section(1, vec([]));
     out.bytes(emptyType);
     out.bytes(memSec);
+    out.bytes(globSec);
     const w = new ByteWriter();
     w.bytes(nameBytes("memory"));
     w.u8(0x02);
@@ -519,7 +786,7 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
     out.bytes(section(7, vec([w.finish()])));
   }
 
-  return { bytes: out.finish(), exports: compiled.map((c) => c.exp) };
+  return { bytes: out.finish(), exports: compiled.map((c) => c.exp), wasmSkipped: skipped };
 }
 
 export async function instantiateWasm(bytes: Uint8Array): Promise<WebAssembly.Instance> {

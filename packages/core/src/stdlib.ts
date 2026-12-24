@@ -97,7 +97,9 @@ export function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[],
     case "slice.get": {
       const xs = asList(args[0]!);
       const idx = Math.trunc(num(args[1]!));
-      if (!Number.isFinite(idx) || idx < 0 || idx >= xs.length) return { t: "null" };
+      if (!Number.isFinite(idx) || idx < 0 || idx >= xs.length) {
+        throw new Error("slice.get index out of bounds");
+      }
       return xs[idx] ?? { t: "null" };
     }
     case "slice.map": return { t: "slice", v: asList(args[0]!).map((x) => ctx.callFn(rawNames[1]!, [x])) };
@@ -168,20 +170,16 @@ export function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[],
       catch { return { t: "bool", v: false }; }
     }
     case "str.base64_encode": {
-      try {
-        const bytes = new TextEncoder().encode(str(args[0]!));
-        let bin = "";
-        for (const b of bytes) bin += String.fromCharCode(b);
-        return { t: "str", v: btoa(bin) };
-      } catch {
-        return { t: "result_err", v: { t: "str", v: "invalid_base64" } };
-      }
+      const bytes = new TextEncoder().encode(str(args[0]!));
+      let bin = "";
+      for (const b of bytes) bin += String.fromCharCode(b);
+      return { t: "str", v: btoa(bin) };
     }
     case "str.base64_decode": {
       try {
         const bin = atob(str(args[0]!));
         const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
-        return { t: "str", v: new TextDecoder().decode(bytes) };
+        return { t: "result_ok", v: { t: "str", v: new TextDecoder().decode(bytes) } };
       } catch {
         return { t: "result_err", v: { t: "str", v: "invalid_base64" } };
       }
@@ -194,7 +192,7 @@ export function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[],
     }
     case "url.encode": return { t: "str", v: encodeURIComponent(str(args[0]!)) };
     case "json.parse": {
-      try { return { t: "str", v: JSON.stringify(JSON.parse(str(args[0]!))) }; }
+      try { return { t: "result_ok", v: { t: "str", v: JSON.stringify(JSON.parse(str(args[0]!))) } }; }
       catch { return { t: "result_err", v: { t: "str", v: "invalid_json" } }; }
     }
     case "json.stringify": return { t: "str", v: args[0]?.t === "str" ? args[0].v : JSON.stringify(args[0] ?? null) };

@@ -156,23 +156,90 @@ function asBool(v: RuntimeValue): boolean {
   return false;
 }
 
+function unwrapContractValue(v: RuntimeValue | null): RuntimeValue | null {
+  if (!v) return null;
+  if (v.t === "secret") return unwrapContractValue(v.v);
+  return v;
+}
+
+function parseContractLiteral(raw: string): RuntimeValue | null {
+  if (raw === "true") return { t: "bool", v: true };
+  if (raw === "false") return { t: "bool", v: false };
+  if (/^-?[0-9]+$/.test(raw)) {
+    try { return { t: "i64", v: BigInt(raw) }; } catch { return null; }
+  }
+  if (/^-?[0-9]+\.[0-9]+$/.test(raw)) return { t: "f64", v: Number(raw) };
+  return { t: "str", v: raw };
+}
+
+function compareContract(left: RuntimeValue, op: string, right: RuntimeValue): boolean {
+  const l = unwrapContractValue(left);
+  const r = unwrapContractValue(right);
+  if (!l || !r) return false;
+  if (l.t === "str" || r.t === "str") {
+    const ls = l.t === "str" ? l.v : l.t === "i64" ? l.v.toString() : l.t === "f64" || l.t === "bool" ? String(l.v) : "";
+    const rs = r.t === "str" ? r.v : r.t === "i64" ? r.v.toString() : r.t === "f64" || r.t === "bool" ? String(r.v) : "";
+    if (op === "==") return ls === rs;
+    if (op === "!=") return ls !== rs;
+    if (op === ">") return ls > rs;
+    if (op === ">=") return ls >= rs;
+    if (op === "<") return ls < rs;
+    if (op === "<=") return ls <= rs;
+    return false;
+  }
+  if (l.t === "bool" || r.t === "bool") {
+    const lb = l.t === "bool" ? l.v : Boolean(l.t === "i64" ? l.v !== 0n : l.t === "f64" ? l.v : false);
+    const rb = r.t === "bool" ? r.v : Boolean(r.t === "i64" ? r.v !== 0n : r.t === "f64" ? r.v : false);
+    if (op === "==") return lb === rb;
+    if (op === "!=") return lb !== rb;
+    return false;
+  }
+  if (l.t === "i64" && r.t === "i64") {
+    if (op === ">") return l.v > r.v;
+    if (op === ">=") return l.v >= r.v;
+    if (op === "<") return l.v < r.v;
+    if (op === "<=") return l.v <= r.v;
+    if (op === "!=") return l.v !== r.v;
+    return l.v === r.v;
+  }
+  const ln = l.t === "i64" ? Number(l.v) : l.t === "f64" ? l.v : NaN;
+  const rn = r.t === "i64" ? Number(r.v) : r.t === "f64" ? r.v : NaN;
+  if (op === ">") return ln > rn;
+  if (op === ">=") return ln >= rn;
+  if (op === "<") return ln < rn;
+  if (op === "<=") return ln <= rn;
+  if (op === "!=") return ln !== rn;
+  return ln === rn;
+}
+
 function evalContract(expr: string, env: Map<string, RuntimeValue>, result: RuntimeValue | null): boolean {
-  const m = expr.trim().match(/^([A-Za-z0-9_.]+)\s*(>=|<=|==|!=|>|<)\s*([A-Za-z0-9_.+-]+)$/);
-  if (!m) return true;
+  const m = expr.trim().match(/^([A-Za-z0-9_.]+)\s*(>=|<=|==|!=|>|<)\s*("[^"]*"|[A-Za-z0-9_.+-]+)$/);
+  if (!m) return false;
   const leftName = m[1]!;
   const op = m[2]!;
-  const rightRaw = m[3]!;
-  const left = leftName === "result" || leftName === "ret" ? result : env.get(leftName) ?? null;
-  if (!left) return true;
-  const rightVal = env.get(rightRaw);
-  const l = asNumber(left);
-  const r = rightVal ? asNumber(rightVal) : Number(rightRaw);
-  if (op === ">") return l > r;
-  if (op === ">=") return l >= r;
-  if (op === "<") return l < r;
-  if (op === "<=") return l <= r;
-  if (op === "!=") return l !== r;
-  return l === r;
+  const rightRaw = m[3]!.startsWith("\"") ? m[3]!.slice(1, -1) : m[3]!;
+  const left = unwrapContractValue(leftName === "result" || leftName === "ret" ? result : env.get(leftName) ?? null);
+  if (!left) return false;
+  const rightVal = env.get(rightRaw) ?? parseContractLiteral(rightRaw);
+  if (!rightVal) return false;
+  return compareContract(left, op, rightVal);
+}
+
+export function checkFnContracts(
+  fn: FnNode,
+  args: RuntimeValue[],
+  kind: "pre" | "post",
+  result: RuntimeValue | null,
+): string | null {
+  const env = new Map<string, RuntimeValue>();
+  fn.params.filter((p) => !p.cap).forEach((p, i) => env.set(p.name, args[i] ?? { t: "null" }));
+  for (const c of fn.contracts) {
+    if (c.kind !== kind) continue;
+    if (!evalContract(c.expr, env, result)) {
+      return kind === "pre" ? `E230_CONTRACT_PRE: ${c.expr}` : `E231_CONTRACT_POST: ${c.expr}`;
+    }
+  }
+  return null;
 }
 
 function resolve(op: Operand, env: Map<string, RuntimeValue>, ssa: Map<number, RuntimeValue>, host: HostState): RuntimeValue {
@@ -487,11 +554,8 @@ function interpretFn(
   const env = new Map<string, RuntimeValue>();
   const valueParams = fn.params.filter((p) => !p.cap);
   valueParams.forEach((p, i) => env.set(p.name, args[i] ?? { t: "null" }));
-  for (const c of fn.contracts) {
-    if (c.kind === "pre" && !evalContract(c.expr, env, null)) {
-      throw new Error(`precondition failed: ${c.expr}`);
-    }
-  }
+  const preError = checkFnContracts(fn, args, "pre", null);
+  if (preError) throw new Error(preError);
   const ssa = new Map<number, RuntimeValue>();
   const phiSeen = new Set<number>();
   const labels = new Map<string, number>();
@@ -525,11 +589,8 @@ function interpretFn(
     }
     if (ins.kind === "ret") {
       const value = ins.value ? resolve(ins.value, env, ssa, host) : { t: "null" as const };
-      for (const c of fn.contracts) {
-        if (c.kind === "post" && !evalContract(c.expr, env, value)) {
-          throw new Error(`postcondition failed: ${c.expr}`);
-        }
-      }
+      const postError = checkFnContracts(fn, args, "post", value);
+      if (postError) throw new Error(postError);
       return value;
     }
     const op = ins.kind === "assign" ? ins.op : ins.op;
@@ -780,6 +841,10 @@ export async function runModule(
       const wasm = emitWasm(mod);
       const exp = wasm.exports.find((e) => e.name === fn.name);
       if (exp && wasmMagicOk(wasm.bytes)) {
+        const preError = checkFnContracts(fn, args, "pre", null);
+        if (preError) {
+          return { ok: false, value: null, error: preError, logs: host.logs, usedWasm: false, wasmMs: null, host };
+        }
         wasmReady = true;
         const t0 = nowMs();
         let result: number | bigint;
@@ -799,6 +864,10 @@ export async function runModule(
             : exp.result === "i64"
               ? { t: "i64", v: wrapI64(BigInt(result)) }
               : { t: "f64", v: Number(result) };
+        const postError = checkFnContracts(fn, args, "post", value);
+        if (postError) {
+          return { ok: false, value: null, error: postError, logs: host.logs, usedWasm: true, wasmMs, host };
+        }
         return { ok: true, value, error: null, logs: host.logs, usedWasm: true, wasmMs, host };
       }
     } catch (err) {

@@ -711,7 +711,13 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         type = prim("i64", line);
       } else if (op === "str.split") {
         type = { kind: "slice", inner: prim("str", line), line };
-      } else if (op.startsWith("str.") || op.startsWith("url.") || op === "json.stringify" || op === "hmac.sha256" || op === "json.parse") {
+      } else if (op === "json.parse" || op === "str.base64_decode") {
+        type = { kind: "result", ok: prim("str", line), err: prim("str", line), line };
+      } else if (op === "slice.get") {
+        const src = vals[0]?.type;
+        const inner = src && unwrapSecret(src).kind === "slice" ? (unwrapSecret(src) as { inner: TypeNode }).inner : prim("f64", line);
+        type = inner;
+      } else if (op.startsWith("str.") || op.startsWith("url.") || op === "json.stringify" || op === "hmac.sha256") {
         type = prim("str", line);
       } else if (op === "stats.rolling_mean" || op === "na.fill") {
         type = { kind: "slice", inner: prim("f64", line), line };
