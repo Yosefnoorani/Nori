@@ -1,5 +1,5 @@
 import type {
-  FnNode, Instr, ModuleAst, Operand, Opcode, QueryNode, TableNode, TypeNode,
+  FnNode, Instr, ModuleAst, Operand, Opcode, ParamNode, QueryNode, TableNode, TypeNode,
 } from "./ast.js";
 import { isSecretType, typeToString, typesEqual, unwrapSecret } from "./ast.js";
 import { checkCompat } from "./compat.js";
@@ -20,6 +20,8 @@ interface Symbols {
 interface ValueInfo {
   type: TypeNode;
   secret: boolean;
+  isCap: boolean;
+  name?: string;
 }
 
 const FX_ALLOWS: Record<string, Set<string>> = {
@@ -86,14 +88,28 @@ function fxAllowsCallee(callerFx: string, calleeFx: string): boolean {
   return (FX_CALLEES[callerFx] ?? new Set()).has(calleeFx);
 }
 
-function capMatches(arg: TypeNode, param: TypeNode): boolean {
-  if (param.kind === "domain") return arg.kind === "domain";
-  if (param.kind === "tablecap") return arg.kind === "tablecap" && arg.table === param.table;
+function capMatches(arg: ValueInfo, paramName: string, param: TypeNode): boolean {
+  if (!arg.isCap) return false;
+  const t = unwrapSecret(arg.type);
+  if (param.kind === "domain") return t.kind === "domain" && arg.name === paramName;
+  if (param.kind === "tablecap") return t.kind === "tablecap" && t.table === param.table;
   if (param.kind === "llmcap") {
-    return arg.kind === "llmcap" && arg.maxCost > 0 && arg.timeoutMs > 0
-      && arg.maxCost <= param.maxCost && arg.timeoutMs <= param.timeoutMs;
+    return t.kind === "llmcap" && t.maxCost > 0 && t.timeoutMs > 0
+      && t.maxCost <= param.maxCost && t.timeoutMs <= param.timeoutMs;
   }
-  return typesEqual(arg, param);
+  return typesEqual(t, param);
+}
+
+function callerHoldsCap(fn: FnNode, param: { name: string; type: TypeNode }): boolean {
+  return fn.params.some((p) => {
+    if (!p.cap) return false;
+    if (param.type.kind === "domain") return p.type.kind === "domain" && p.name === param.name;
+    if (param.type.kind === "tablecap") return p.type.kind === "tablecap" && p.type.table === param.type.table;
+    if (param.type.kind === "llmcap") {
+      return p.type.kind === "llmcap" && p.type.maxCost >= param.type.maxCost && p.type.timeoutMs >= param.type.timeoutMs;
+    }
+    return false;
+  });
 }
 
 function typesCompatible(actual: TypeNode, expected: TypeNode): boolean {
@@ -105,7 +121,15 @@ function typesCompatible(actual: TypeNode, expected: TypeNode): boolean {
 }
 
 function hasLlmCap(fn: FnNode): boolean {
-  return fn.params.some((p) => p.type.kind === "llmcap" && p.type.maxCost > 0 && p.type.timeoutMs > 0);
+  return fn.params.some((p) => p.cap && p.type.kind === "llmcap" && p.type.maxCost > 0 && p.type.timeoutMs > 0);
+}
+
+function queryTables(q: QueryNode): string[] {
+  return [q.table, ...(q.joins ?? []).map((j) => j.table)];
+}
+
+function bareCol(column: string): string {
+  return column.includes(".") ? column.slice(column.lastIndexOf(".") + 1) : column;
 }
 
 function tenantScoped(table: TableNode): boolean {
@@ -153,7 +177,7 @@ function resolveOperand(
     return v;
   }
   if (op.kind === "name") {
-    if (op.name === "na") return { type: prim("f64", op.line), secret: false };
+    if (op.name === "na") return { type: prim("f64", op.line), secret: false, isCap: false };
     const v = env.get(op.name);
     if (!v) {
       out.push(diag({
@@ -166,11 +190,11 @@ function resolveOperand(
     }
     return v;
   }
-  if (op.kind === "f64") return { type: prim("f64", op.line), secret: false };
-  if (op.kind === "i64") return { type: prim("i64", op.line), secret: false };
-  if (op.kind === "bool") return { type: prim("bool", op.line), secret: false };
-  if (op.kind === "str") return { type: prim("str", op.line), secret: false };
-  if (op.kind === "ctx_tenant") return { type: prim("str", op.line), secret: false };
+  if (op.kind === "f64") return { type: prim("f64", op.line), secret: false, isCap: false };
+  if (op.kind === "i64") return { type: prim("i64", op.line), secret: false, isCap: false };
+  if (op.kind === "bool") return { type: prim("bool", op.line), secret: false, isCap: false };
+  if (op.kind === "str") return { type: prim("str", op.line), secret: false, isCap: false };
+  if (op.kind === "ctx_tenant") return { type: prim("str", op.line), secret: false, isCap: false };
   return null;
 }
 
@@ -197,6 +221,115 @@ function arithResult(op: Opcode, line: number): TypeNode {
   return prim("f64", line);
 }
 
+const INDIRECT_OPS = new Set([
+  "async.spawn", "async.fanout", "policy.retry",
+  "slice.map", "slice.filter", "slice.flat_map", "slice.group_by",
+  "slice.any", "slice.all", "slice.reduce",
+]);
+
+function pushUnique(out: Diagnostic[], d: Diagnostic): void {
+  if (out.some((x) => x.code === d.code && x.fn === d.fn && x.line === d.line && x.message === d.message)) return;
+  out.push(d);
+}
+
+function checkQuerySecrets(
+  fn: FnNode,
+  q: QueryNode,
+  argOps: Operand[],
+  env: Map<string, ValueInfo>,
+  ssa: Map<number, ValueInfo>,
+  dest: number | null,
+  line: number,
+  out: Diagnostic[],
+): void {
+  const n = Math.min(argOps.length, q.params.length);
+  for (let i = 0; i < n; i++) {
+    const param = q.params[i]!;
+    const arg = resolveOperand(argOps[i]!, env, ssa, fn, dest, out);
+    if (!arg) continue;
+    if ((arg.secret || isSecretType(arg.type)) && !isSecretType(param.type)) {
+      pushUnique(out, diag({
+        fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
+        message: `secret value passed to non-secret query parameter '${param.name}' of ${q.name}`,
+        fix_hint: `Declare query parameter '${param.name}' as secret<${typeToString(unwrapSecret(param.type))}> or pass a non-secret value.`,
+        line,
+      }));
+    }
+  }
+}
+
+function checkIndirectCallee(
+  fn: FnNode,
+  op: string,
+  args: Operand[],
+  vals: Array<ValueInfo | null>,
+  env: Map<string, ValueInfo>,
+  ssa: Map<number, ValueInfo>,
+  sym: Symbols,
+  line: number,
+  dest: number | null,
+  out: Diagnostic[],
+): void {
+  if (!INDIRECT_OPS.has(op)) return;
+  const calleeIdx = op.startsWith("slice.") ? 1 : 0;
+  const calleeOp = args[calleeIdx];
+  const calleeName = calleeOp?.kind === "name" ? calleeOp.name : null;
+  if (!calleeName) return;
+  const callee = sym.fns.get(calleeName);
+  if (!callee) return;
+
+  if (!fxAllowsCallee(fn.mode.fx, callee.mode.fx)) {
+    pushUnique(out, diag({
+      fn: fn.name, instr: dest, code: "E300_EFFECT",
+      message: `fx=${fn.mode.fx} cannot call ${calleeName} with fx=${callee.mode.fx}`,
+      fix_hint: `Raise ${fn.name} to an fx mode that subsumes ${callee.mode.fx}, or call a callee whose effects ${fn.mode.fx} already permits.`,
+      line,
+    }));
+  }
+
+  for (const param of callee.params) {
+    if (!param.cap) continue;
+    if (!callerHoldsCap(fn, param)) {
+      pushUnique(out, diag({
+        fn: fn.name, instr: dest, code: "E410_CAPABILITY_DENIED",
+        message: `${op} of ${calleeName} requires capability ${typeToString(param.type)} for '${param.name}'`,
+        fix_hint: `Add a matching cap parameter to ${fn.name} so ${calleeName} can be invoked indirectly.`,
+        line,
+      }));
+    }
+  }
+
+  const valueParams = callee.params.filter((p) => !p.cap);
+  const leak = (arg: ValueInfo | null | undefined, param: ParamNode | undefined) => {
+    if (!arg || !param) return;
+    if ((arg.secret || isSecretType(arg.type)) && !isSecretType(param.type)) {
+      pushUnique(out, diag({
+        fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
+        message: `secret value passed to non-secret parameter '${param.name}' of ${calleeName}`,
+        fix_hint: `Change '${param.name}' to secret<${typeToString(unwrapSecret(param.type))}> or pass a non-secret handle.`,
+        line,
+      }));
+    }
+  };
+
+  if (op === "async.spawn" || op === "policy.retry" || op === "async.fanout") {
+    const n = Math.min(args.length - 1, valueParams.length);
+    for (let i = 0; i < n; i++) {
+      const arg = vals[i + 1] ?? resolveOperand(args[i + 1]!, env, ssa, fn, dest, out);
+      leak(arg, valueParams[op === "async.fanout" ? 0 : i]);
+    }
+    return;
+  }
+
+  const sliceVal = vals[0] ?? (args[0] ? resolveOperand(args[0], env, ssa, fn, dest, out) : null);
+  if (op === "slice.reduce") {
+    leak(vals[2] ?? (args[2] ? resolveOperand(args[2], env, ssa, fn, dest, out) : null), valueParams[0]);
+    leak(sliceVal, valueParams[1] ?? valueParams[0]);
+    return;
+  }
+  leak(sliceVal, valueParams[0]);
+}
+
 function checkEffect(fn: FnNode, op: string, line: number, instr: number | null, out: Diagnostic[]): void {
   const allowed = FX_ALLOWS[fn.mode.fx] ?? new Set();
   if (op === "log" || op === "net.post" || op === "db.query" || op === "ai.infer") {
@@ -214,7 +347,7 @@ function checkEffect(fn: FnNode, op: string, line: number, instr: number | null,
 function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
   const env = new Map<string, ValueInfo>();
   for (const p of fn.params) {
-    env.set(p.name, { type: p.type, secret: isSecretType(p.type) });
+    env.set(p.name, { type: p.type, secret: isSecretType(p.type), isCap: p.cap, name: p.name });
   }
   const ssa = new Map<number, ValueInfo>();
   const defined = new Set<number>();
@@ -236,7 +369,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         return null;
       }
       if (op === "phi" && i === 1 && a.kind === "ssa" && !ssa.has(a.index) && laterDefs.has(a.index)) {
-        return { type: prim("f64", a.line), secret: false };
+        return { type: prim("f64", a.line), secret: false, isCap: false };
       }
       return resolveOperand(a, env, ssa, fn, dest, out);
     });
@@ -259,18 +392,21 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
             fix_hint: "Declare the query before calling db.query_batch.",
             line,
           }));
-        } else if (!tables.has(q.table)) {
-          out.push(diag({
-            fn: fn.name, instr: dest, code: "E410_CAPABILITY_DENIED",
-            message: `query '${q.name}' touches table '${q.table}' without a Table cap`,
-            fix_hint: `Add parameter 'cap ${q.table}: Table<${q.table}>' to ${fn.name}.`,
-            line,
-          }));
+        } else {
+          for (const tname of queryTables(q)) {
+            if (!tables.has(tname)) {
+              out.push(diag({
+                fn: fn.name, instr: dest, code: "E410_CAPABILITY_DENIED",
+                message: `query '${q.name}' touches table '${tname}' without a Table cap`,
+                fix_hint: `Add parameter 'cap ${tname}: Table<${tname}>' to ${fn.name}.`,
+                line,
+              }));
+            }
+          }
+          checkQuerySecrets(fn, q, args.slice(1), env, ssa, dest, line, out);
         }
       }
-      if ((op === "hmac.sha256" || op === "webhook.verify") && false) {
-        // secrets are allowed as HMAC inputs; the digest is not secret-tainted below
-      }
+      checkIndirectCallee(fn, op, args, vals, env, ssa, sym, line, dest, out);
     } else if (op === "fold.add.f64") {
       const v = vals[0];
       if (v && (unwrapSecret(v.type).kind !== "slice" || (unwrapSecret(v.type) as { inner: TypeNode }).inner.kind !== "prim")) {
@@ -316,7 +452,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
           const arg = resolveOperand(argOp, env, ssa, fn, dest, out);
           if (!arg) continue;
           if (param.cap) {
-            if (!capMatches(unwrapSecret(arg.type), param.type)) {
+            if (!arg.isCap || !capMatches(arg, param.name, param.type)) {
               out.push(diag({
                 fn: fn.name, instr: dest, code: "E410_CAPABILITY_DENIED",
                 message: `call to ${calleeName} requires capability ${typeToString(param.type)} for '${param.name}'`,
@@ -413,14 +549,17 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
           }));
         }
       } else {
-        if (!tables.has(q.table)) {
-          out.push(diag({
-            fn: fn.name, instr: dest, code: "E410_CAPABILITY_DENIED",
-            message: `query '${q.name}' touches table '${q.table}' without a Table cap`,
-            fix_hint: `Add parameter 'cap ${q.table}: Table<${q.table}>' to ${fn.name}.`,
-            line,
-          }));
+        for (const tname of queryTables(q)) {
+          if (!tables.has(tname)) {
+            out.push(diag({
+              fn: fn.name, instr: dest, code: "E410_CAPABILITY_DENIED",
+              message: `query '${q.name}' touches table '${tname}' without a Table cap`,
+              fix_hint: `Add parameter 'cap ${tname}: Table<${tname}>' to ${fn.name}.`,
+              line,
+            }));
+          }
         }
+        checkQuerySecrets(fn, q, args.slice(1), env, ssa, dest, line, out);
         const table = sym.tables.get(q.table);
         // Tenant isolation is reported once per query in verifyQueries.
         if (q.op === "select" && fn.mode.fx === "db_write") {
@@ -445,6 +584,14 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
       }
     } else if (op === "ai.infer") {
       if (!hasLlmCap(fn)) {
+        if (fn.params.some((p) => !p.cap && p.type.kind === "llmcap")) {
+          out.push(diag({
+            fn: fn.name, instr: dest, code: "E410_CAPABILITY_DENIED",
+            message: "ai.infer requires an explicit cap LlmCap parameter",
+            fix_hint: "Mark the LlmCap parameter with `cap`, for example `cap llm: LlmCap<0.02, 3000>`.",
+            line,
+          }));
+        }
         out.push(diag({
           fn: fn.name, instr: dest, code: "E710_AI_BUDGET_REQUIRED",
           message: "ai.infer requires an LlmCap<max_cost, timeout> parameter",
@@ -503,22 +650,19 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
       } else if (op === "net.post") {
         type = prim("str", line);
         secret = false;
-      } else       if (op === "log") {
+      } else if (op === "log") {
         type = prim("str", line);
       } else if (op === "phi") {
         type = vals[0]?.type ?? prim("f64", line);
-        secret = vals[0]?.secret ?? false;
+        secret = vals.some((v) => v?.secret);
       } else if (op === "lt.i64" || op === "gt.i64" || op === "result.is_ok" || op === "na.is" || op === "slice.any" || op === "slice.all" || op === "str.regex_match" || op === "webhook.verify" || op === "rate.limit") {
         type = prim("bool", line);
-        secret = false;
       } else if (op === "div.i64" || op === "rem.i64" || op === "slice.len") {
         type = prim("i64", line);
       } else if (op === "str.split") {
         type = { kind: "slice", inner: prim("str", line), line };
-        secret = false;
       } else if (op.startsWith("str.") || op.startsWith("url.") || op === "json.stringify" || op === "hmac.sha256" || op === "json.parse") {
         type = prim("str", line);
-        secret = false;
       } else if (op === "stats.rolling_mean" || op === "na.fill") {
         type = { kind: "slice", inner: prim("f64", line), line };
       } else if (op === "stats.linreg" || op === "frame.select") {
@@ -541,11 +685,14 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         }
       } else if (op === "async.spawn" || op === "policy.retry") {
         const calleeName = args[0]?.kind === "name" ? args[0].name : "";
-        type = sym.fns.get(calleeName)?.ret ?? prim("str", line);
+        const callee = sym.fns.get(calleeName);
+        type = callee?.ret ?? prim("str", line);
+        if (callee && isSecretType(callee.ret)) secret = true;
       } else if (op === "async.fanout") {
         const calleeName = args[0]?.kind === "name" ? args[0].name : "";
-        const ret = sym.fns.get(calleeName)?.ret;
-        type = { kind: "slice", inner: ret ?? prim("f64", line), line };
+        const callee = sym.fns.get(calleeName);
+        type = { kind: "slice", inner: callee?.ret ?? prim("f64", line), line };
+        if (callee && isSecretType(callee.ret)) secret = true;
       } else if (op === "result.unwrap_or" || op === "try" || op === "async.await" || op === "actor.recv") {
         type = vals[0]?.type ?? prim("str", line);
         if (op === "result.unwrap_or" && vals[0] && unwrapSecret(vals[0].type).kind === "result") {
@@ -555,7 +702,13 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         type = prim("str", line);
       }
       if (op === "hmac.sha256" || op === "webhook.verify") secret = false;
-      ssa.set(dest, { type, secret });
+      if (INDIRECT_OPS.has(op)) {
+        const calleeIdx = op.startsWith("slice.") ? 1 : 0;
+        const calleeOp = args[calleeIdx];
+        const callee = calleeOp?.kind === "name" ? sym.fns.get(calleeOp.name) : undefined;
+        if (callee && isSecretType(callee.ret)) secret = true;
+      }
+      ssa.set(dest, { type, secret, isCap: false });
     }
   };
 
@@ -604,6 +757,111 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
         }));
       }
     }
+  });
+
+  const lookup = (op: Operand): ValueInfo | null => {
+    if (op.kind === "ssa") return ssa.get(op.index) ?? null;
+    if (op.kind === "name") return env.get(op.name) ?? null;
+    return null;
+  };
+  let taintChanged = true;
+  while (taintChanged) {
+    taintChanged = false;
+    for (const ins of fn.body) {
+      if (ins.kind !== "assign") continue;
+      const cur = ssa.get(ins.dest);
+      if (!cur) continue;
+      let secret = ins.args.some((a) => lookup(a)?.secret);
+      if (ins.op === "call") {
+        const calleeName = ins.args[0]?.kind === "name" ? ins.args[0].name : "";
+        const callee = sym.fns.get(calleeName);
+        if (callee && isSecretType(callee.ret)) secret = true;
+      } else if (INDIRECT_OPS.has(ins.op)) {
+        const calleeIdx = ins.op.startsWith("slice.") ? 1 : 0;
+        const calleeOp = ins.args[calleeIdx];
+        const callee = calleeOp?.kind === "name" ? sym.fns.get(calleeOp.name) : undefined;
+        if (callee && isSecretType(callee.ret)) secret = true;
+      } else if (ins.op === "db.query" || ins.op === "ai.infer" || ins.op === "net.post") {
+        secret = false;
+      }
+      if (ins.op === "hmac.sha256" || ins.op === "webhook.verify") secret = false;
+      if (secret !== cur.secret) {
+        ssa.set(ins.dest, { ...cur, secret });
+        taintChanged = true;
+      }
+    }
+  }
+
+  fn.body.forEach((ins: Instr, idx) => {
+    if (ins.kind === "ret") {
+      if (ins.value && lookup(ins.value)?.secret && !isSecretType(fn.ret)) {
+        pushUnique(out, diag({
+          fn: fn.name, instr: null, code: "E420_SECRET_LEAK",
+          message: "secret value returned from function",
+          fix_hint: `Change the return type to ${typeToString({ kind: "secret", inner: unwrapSecret(lookup(ins.value)!.type), line: ins.line })} or return a non-secret handle.`,
+          line: ins.line,
+        }));
+      }
+      return;
+    }
+    if (ins.kind !== "assign" && ins.kind !== "side") return;
+    const op = ins.op;
+    const args = ins.args;
+    const dest = ins.kind === "assign" ? ins.dest : null;
+    const line = ins.line;
+    if (op === "log" && args.some((a) => lookup(a)?.secret)) {
+      pushUnique(out, diag({
+        fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
+        message: "secret value passed to log",
+        fix_hint: "Log a redacted identifier instead of the secret payload.",
+        line,
+        fix: { startLine: line, endLine: line, replacement: `  // fixed: secret is not logged` },
+      }));
+    } else if (op === "ai.infer" && args.some((a) => lookup(a)?.secret)) {
+      pushUnique(out, diag({
+        fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
+        message: "secret value passed to ai.infer",
+        fix_hint: "Send a non-secret prompt or a redacted handle.",
+        line,
+      }));
+    } else if (op === "net.post") {
+      const connName = args[0]?.kind === "name" ? args[0].name : null;
+      const conn = connName ? sym.connectors.get(connName) : undefined;
+      if (conn && args.slice(1).some((a) => lookup(a)?.secret) && !conn.allowSecrets) {
+        pushUnique(out, diag({
+          fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
+          message: `secret sent to unauthorized domain '${conn.domain}'`,
+          fix_hint: "Do not send secrets over net.post, or mark the connector allow_secrets true.",
+          line,
+        }));
+      }
+    } else if (op === "call") {
+      const calleeName = args[0]?.kind === "name" ? args[0].name : null;
+      const callee = calleeName ? sym.fns.get(calleeName) : undefined;
+      if (!callee) return;
+      const n = Math.min(args.length - 1, callee.params.length);
+      for (let i = 0; i < n; i++) {
+        const param = callee.params[i]!;
+        if (param.cap) continue;
+        const arg = lookup(args[i + 1]!);
+        if (arg && (arg.secret || isSecretType(arg.type)) && !isSecretType(param.type)) {
+          pushUnique(out, diag({
+            fn: fn.name, instr: dest, code: "E420_SECRET_LEAK",
+            message: `secret value passed to non-secret parameter '${param.name}' of ${calleeName}`,
+            fix_hint: `Change '${param.name}' to secret<${typeToString(unwrapSecret(param.type))}> or pass a non-secret handle.`,
+            line,
+          }));
+        }
+      }
+    } else if (op === "db.query" || op === "db.query_batch") {
+      const qn = args[0]?.kind === "name" ? args[0].name : null;
+      const q = qn ? sym.queries.get(qn) : undefined;
+      if (q) checkQuerySecrets(fn, q, args.slice(1), env, ssa, dest, line, out);
+    } else if (INDIRECT_OPS.has(op)) {
+      const vals = args.map((a) => lookup(a));
+      checkIndirectCallee(fn, op, args, vals, env, ssa, sym, line, dest, out);
+    }
+    void idx;
   });
 }
 
@@ -667,13 +925,50 @@ function verifyQueries(mod: ModuleAst, sym: Symbols, out: Diagnostic[]): void {
       }
     }
     const scoped = [d.table, ...(d.joins ?? []).map((j) => j.table)];
+    const joined = (d.joins ?? []).length > 0;
+    const isolated = new Set<string>();
     for (const tname of scoped) {
       const t = sym.tables.get(tname);
-      if (t && tenantScoped(t) && !d.preds.some((p) => p.kind === "eq_tenant")) {
+      if (!t || !tenantScoped(t)) {
+        isolated.add(tname);
+        continue;
+      }
+      const ok = d.preds.some((p) => {
+        if (p.kind !== "eq_tenant") return false;
+        if (!joined) return true;
+        if (tname === d.table) return p.column === "tenant" || p.column === `${tname}.tenant`;
+        return p.column === `${tname}.tenant`;
+      });
+      if (ok) isolated.add(tname);
+    }
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const j of d.joins ?? []) {
+        const leftTenant = bareCol(j.left) === "tenant";
+        const rightTenant = bareCol(j.right) === "tenant";
+        if (!leftTenant || !rightTenant) continue;
+        const leftTable = j.left.includes(".") ? j.left.slice(0, j.left.lastIndexOf(".")) : d.table;
+        const rightTable = j.right.includes(".") ? j.right.slice(0, j.right.lastIndexOf(".")) : j.table;
+        if (isolated.has(leftTable) && !isolated.has(rightTable)) {
+          isolated.add(rightTable);
+          grew = true;
+        }
+        if (isolated.has(rightTable) && !isolated.has(leftTable)) {
+          isolated.add(leftTable);
+          grew = true;
+        }
+      }
+    }
+    for (const tname of scoped) {
+      const t = sym.tables.get(tname);
+      if (t && tenantScoped(t) && !isolated.has(tname)) {
         out.push(diag({
           fn: null, instr: null, code: "E430_TENANT_ISOLATION",
           message: `tenant-scoped table '${tname}' queried without tenant=ctx.tenant`,
-          fix_hint: "Add `and tenant = ctx.tenant` to the query where clause.",
+          fix_hint: joined
+            ? `Add \`${tname}.tenant = ctx.tenant\` or join ${tname} on tenant.`
+            : "Add `and tenant = ctx.tenant` to the query where clause.",
           line: d.line,
         }));
       }

@@ -12,6 +12,7 @@ import {
   encodeNrb,
   roundTripNrb,
   runModule,
+  defaultHost,
   runSim,
   humanView,
   sha256Hex,
@@ -557,4 +558,305 @@ test("frame stats and durable 10k sim", async () => {
   assert.equal(report.runs, 10000);
   assert.equal(report.doubleCharges, 0);
   assert.equal(report.ok, true);
+});
+
+test("secret taint survives string, json, and phi transforms", () => {
+  const trim = checkSource(`mod t
+@mode(mem=own, fx=io, conc=async)
+fn leak(s: secret<str>) -> str {
+  %0 = str.trim s
+  log %0
+  ret "ok"
+}
+`);
+  assert.ok(trim.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"), JSON.stringify(trim.diagnostics));
+
+  const json = checkSource(`mod t
+@mode(mem=own, fx=io, conc=async)
+fn leak(s: secret<str>) -> str {
+  %0 = json.stringify s
+  log %0
+  ret "ok"
+}
+`);
+  assert.ok(json.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"), JSON.stringify(json.diagnostics));
+
+  const phi = checkSource(`mod t
+@mode(mem=own, fx=io, conc=async)
+fn leak(safe: str, secret_val: secret<str>) -> str {
+  %0 = phi safe secret_val
+  log %0
+  ret safe
+}
+`);
+  assert.ok(phi.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"), JSON.stringify(phi.diagnostics));
+
+  const hmac = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn sign_webhook(key: secret<str>, body: str) -> str {
+  %0 = hmac.sha256 key body
+  ret %0
+}
+`);
+  assert.equal(hmac.status, "ok", JSON.stringify(hmac.diagnostics));
+
+  const webhook = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn verify_webhook(key: secret<str>, body: str, sig: str) -> bool {
+  %0 = webhook.verify key body sig
+  ret %0
+}
+`);
+  assert.equal(webhook.status, "ok", JSON.stringify(webhook.diagnostics));
+
+  const querySecret = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+}
+query get_charge(id: str) -> charges {
+  select id, tenant from charges where id = $id and tenant = ctx.tenant
+}
+@mode(mem=own, fx=db_read, conc=async)
+fn load(cap charges: Table<charges>, id: secret<str>) -> str {
+  %0 = db.query get_charge id
+  ret "ok"
+}
+`);
+  assert.ok(querySecret.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"), JSON.stringify(querySecret.diagnostics));
+});
+
+test("capability identity and non-cap parameters are E410", () => {
+  const cross = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn callee(cap b: Domain) -> str { ret "ok" }
+@mode(mem=own, fx=pure, conc=async)
+fn caller(cap a: Domain) -> str {
+  %0 = call callee a
+  ret %0
+}
+`);
+  assert.ok(cross.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"), JSON.stringify(cross.diagnostics));
+
+  const llm = checkSource(`mod t
+schema Answer { text: str }
+@mode(mem=own, fx=net, conc=async)
+fn ask(llm: LlmCap<0.02, 3000>, prompt: str) -> str {
+  %0 = ai.infer<Answer> llm prompt
+  ret prompt
+}
+`);
+  assert.ok(llm.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"), JSON.stringify(llm.diagnostics));
+
+  const table = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+}
+query get_charge(id: str) -> charges {
+  select id, tenant from charges where id = $id and tenant = ctx.tenant
+}
+@mode(mem=own, fx=db_read, conc=async)
+fn load(charges: Table<charges>, id: str) -> str {
+  %0 = db.query get_charge id
+  ret id
+}
+`);
+  assert.ok(table.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"), JSON.stringify(table.diagnostics));
+
+  const passTable = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+}
+@mode(mem=own, fx=db_read, conc=async)
+fn load(cap charges: Table<charges>, id: str) -> str { ret id }
+@mode(mem=own, fx=db_read, conc=async)
+fn wrap(charges: Table<charges>, id: str) -> str {
+  %0 = call load charges id
+  ret %0
+}
+`);
+  assert.ok(passTable.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"), JSON.stringify(passTable.diagnostics));
+});
+
+test("indirect calls enforce fx, caps, and secrets", () => {
+  const spawn = checkSource(`mod t
+connector stripe { domain payments }
+@mode(mem=own, fx=net, conc=async)
+fn post(cap payments: Domain, body: str) -> str {
+  %0 = net.post stripe "https://pay.example" body
+  ret %0
+}
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(cap payments: Domain, body: str) -> str {
+  %0 = async.spawn post body
+  ret %0
+}
+`);
+  assert.ok(spawn.diagnostics.some((d) => d.code === "E300_EFFECT"), JSON.stringify(spawn.diagnostics));
+
+  const retry = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+  amount: f64
+}
+query save(id: str, amount: f64) -> charges {
+  upsert into charges (id, tenant, amount) values ($id, ctx.tenant, $amount)
+}
+@mode(mem=own, fx=db_write, conc=async)
+fn write(cap charges: Table<charges>, id: str, amount: f64) -> charges {
+  %0 = db.query save id amount
+  ret %0
+}
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(cap charges: Table<charges>, id: str, amount: f64) -> charges {
+  %0 = policy.retry write id amount
+  ret %0
+}
+`);
+  assert.ok(retry.diagnostics.some((d) => d.code === "E300_EFFECT"), JSON.stringify(retry.diagnostics));
+
+  const missingCap = checkSource(`mod t
+connector stripe { domain payments }
+@mode(mem=own, fx=net, conc=async)
+fn post(cap payments: Domain, body: str) -> str {
+  %0 = net.post stripe "https://pay.example" body
+  ret %0
+}
+@mode(mem=own, fx=net, conc=async)
+fn wrap(body: str) -> str {
+  %0 = async.spawn post body
+  ret %0
+}
+`);
+  assert.ok(missingCap.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"), JSON.stringify(missingCap.diagnostics));
+});
+
+test("join caps, tenant isolation, and tenant-scoped upsert", async () => {
+  const noJoinCap = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+  customer: str
+}
+table customers {
+  id: str pk
+  tenant: str tenant
+  name: str
+}
+query join_customer() -> charges {
+  select id, customer from charges where tenant = ctx.tenant and customers.tenant = ctx.tenant join customers on customer = id
+}
+@mode(mem=own, fx=db_read, conc=async)
+fn joined(cap charges: Table<charges>) -> charges {
+  %0 = db.query join_customer
+  ret %0
+}
+`);
+  assert.ok(noJoinCap.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"), JSON.stringify(noJoinCap.diagnostics));
+
+  const noJoinTenant = checkSource(`mod t
+table charges {
+  id: str pk
+  tenant: str tenant
+  customer: str
+}
+table customers {
+  id: str pk
+  tenant: str tenant
+  name: str
+}
+query join_customer() -> charges {
+  select id, customer from charges where tenant = ctx.tenant join customers on customer = id
+}
+@mode(mem=own, fx=db_read, conc=async)
+fn joined(cap charges: Table<charges>, cap customers: Table<customers>) -> charges {
+  %0 = db.query join_customer
+  ret %0
+}
+`);
+  assert.ok(noJoinTenant.diagnostics.some((d) => d.code === "E430_TENANT_ISOLATION"), JSON.stringify(noJoinTenant.diagnostics));
+  assert.ok(noJoinTenant.diagnostics.some((d) => d.message.includes("customers")), JSON.stringify(noJoinTenant.diagnostics));
+
+  const sql = readFileSync(resolve(root, "examples/rosetta/06_databases_sql.nori"), "utf8");
+  assert.equal(checkSource(sql).status, "ok", JSON.stringify(checkSource(sql).diagnostics));
+  const ast = parse(sql).ast;
+  const joined = await runModule(ast, { fn: "joined_charges", preferWasm: false });
+  assert.equal(joined.ok, true, joined.error);
+
+  const host = defaultHost();
+  host.tables.charges.push({
+    id: { t: "str", v: "ch_shared" },
+    tenant: { t: "str", v: "t2" },
+    customer: { t: "str", v: "cust_other" },
+    amount: { t: "f64", v: 3 },
+  });
+  const saved = await runModule(ast, {
+    fn: "save_charge",
+    args: [
+      { t: "str", v: "ch_shared" },
+      { t: "str", v: "cust_9" },
+      { t: "f64", v: 11 },
+    ],
+    host,
+    preferWasm: false,
+  });
+  assert.equal(saved.ok, true, saved.error);
+  const other = host.tables.charges.find((r) => r.id.t === "str" && r.id.v === "ch_shared" && r.tenant.t === "str" && r.tenant.v === "t2");
+  assert.ok(other);
+  assert.equal(other.customer.t === "str" ? other.customer.v : "", "cust_other");
+  const mine = host.tables.charges.find((r) => r.id.t === "str" && r.id.v === "ch_shared" && r.tenant.t === "str" && r.tenant.v === "t1");
+  assert.ok(mine);
+});
+
+test("runtime net.post rejects secrets unless connector allows them", async () => {
+  const blocked = parse(`mod t
+connector billing_api { domain billing }
+@mode(mem=own, fx=net, conc=async)
+fn leak(cap billing: Domain, api_key: secret<str>) -> str {
+  %0 = net.post billing_api "https://billing.example" api_key
+  ret %0
+}
+`);
+  assert.equal(blocked.diagnostics.length, 0, JSON.stringify(blocked.diagnostics));
+  const denied = await runModule(blocked.ast, {
+    fn: "leak",
+    args: [{ t: "secret", v: { t: "str", v: "s3cr3t" } }],
+    preferWasm: false,
+  });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.host.net.length, 0);
+  assert.equal(JSON.stringify(denied.host.net).includes("s3cr3t"), false);
+
+  const allowed = parse(`mod t
+connector billing_api {
+  domain billing
+  allow_secrets true
+}
+@mode(mem=own, fx=net, conc=async)
+fn send(cap billing: Domain, api_key: secret<str>) -> str {
+  %0 = net.post billing_api "https://billing.example" api_key
+  ret %0
+}
+`);
+  assert.equal(checkSource(`mod t
+connector billing_api {
+  domain billing
+  allow_secrets true
+}
+@mode(mem=own, fx=net, conc=async)
+fn send(cap billing: Domain, api_key: secret<str>) -> str {
+  %0 = net.post billing_api "https://billing.example" api_key
+  ret %0
+}
+`).status, "ok");
+  const sent = await runModule(allowed.ast, {
+    fn: "send",
+    args: [{ t: "secret", v: { t: "str", v: "s3cr3t" } }],
+    preferWasm: false,
+  });
+  assert.equal(sent.ok, true, sent.error);
+  assert.equal(sent.host.net.length, 1);
 });

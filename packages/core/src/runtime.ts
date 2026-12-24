@@ -87,26 +87,46 @@ function resolve(op: Operand, env: Map<string, RuntimeValue>, ssa: Map<number, R
   return { t: "null" };
 }
 
+function cellOf(row: Record<string, RuntimeValue>, column: string): RuntimeValue | undefined {
+  if (row[column] !== undefined) return row[column];
+  const bare = column.includes(".") ? column.slice(column.lastIndexOf(".") + 1) : column;
+  return row[bare];
+}
+
+function predTable(column: string, fallback: string): string {
+  return column.includes(".") ? column.slice(0, column.lastIndexOf(".")) : fallback;
+}
+
+function rowMatches(
+  row: Record<string, RuntimeValue>,
+  preds: QueryNode["preds"],
+  q: QueryNode,
+  args: RuntimeValue[],
+  host: HostState,
+): boolean {
+  for (const p of preds) {
+    const cell = cellOf(row, p.column);
+    if (p.kind === "eq_tenant") {
+      if (!cell || cell.t !== "str" || cell.v !== host.tenant) return false;
+    } else if (p.kind === "eq_lit") {
+      const s = cell?.t === "str" ? cell.v : cell?.t === "f64" ? String(cell.v) : "";
+      if (s !== p.value) return false;
+    } else if (p.kind === "eq_param") {
+      const idx = q.params.findIndex((x) => x.name === p.param);
+      const arg = args[idx];
+      if (!arg || !cell) return false;
+      if (arg.t === "str" && cell.t === "str" && arg.v !== cell.v) return false;
+      if (arg.t === "f64" && cell.t === "f64" && arg.v !== cell.v) return false;
+    }
+  }
+  return true;
+}
+
 function queryRows(q: QueryNode, args: RuntimeValue[], host: HostState): RuntimeValue {
   const rows = host.tables[q.table] ?? [];
-  const match = rows.filter((row) => {
-    for (const p of q.preds) {
-      const cell = row[p.column];
-      if (p.kind === "eq_tenant") {
-        if (!cell || cell.t !== "str" || cell.v !== host.tenant) return false;
-      } else if (p.kind === "eq_lit") {
-        const s = cell?.t === "str" ? cell.v : cell?.t === "f64" ? String(cell.v) : "";
-        if (s !== p.value) return false;
-      } else if (p.kind === "eq_param") {
-        const idx = q.params.findIndex((x) => x.name === p.param);
-        const arg = args[idx];
-        if (!arg || !cell) return false;
-        if (arg.t === "str" && cell.t === "str" && arg.v !== cell.v) return false;
-        if (arg.t === "f64" && cell.t === "f64" && arg.v !== cell.v) return false;
-      }
-    }
-    return true;
-  });
+  const joinedTables = new Set((q.joins ?? []).map((j) => j.table));
+  const primaryPreds = q.preds.filter((p) => !joinedTables.has(predTable(p.column, q.table)));
+  const match = rows.filter((row) => rowMatches(row, primaryPreds, q, args, host));
   if (q.op === "insert" || q.op === "upsert") {
     const rec: Record<string, RuntimeValue> = {};
     q.columns.forEach((c, i) => {
@@ -119,7 +139,16 @@ function queryRows(q: QueryNode, args: RuntimeValue[], host: HostState): Runtime
     });
     if (q.op === "upsert") {
       const pk = Object.keys(rec)[0];
-      const idx = pk ? rows.findIndex((r) => formatCell(r[pk]) === formatCell(rec[pk])) : -1;
+      const idx = pk ? rows.findIndex((r) => {
+        if (formatCell(r[pk]) !== formatCell(rec[pk])) return false;
+        const rowHasTenant = r.tenant != null;
+        const recHasTenant = rec.tenant != null;
+        if (rowHasTenant || recHasTenant) {
+          const rt = r.tenant;
+          return !!rt && rt.t === "str" && rt.v === host.tenant;
+        }
+        return true;
+      }) : -1;
       if (idx >= 0) rows[idx] = rec;
       else rows.push(rec);
     } else {
@@ -132,12 +161,14 @@ function queryRows(q: QueryNode, args: RuntimeValue[], host: HostState): Runtime
   for (const j of q.joins ?? []) {
     const right = host.tables[j.table] ?? [];
     const joined: Array<Record<string, RuntimeValue>> = [];
+    const joinPreds = q.preds.filter((p) => predTable(p.column, q.table) === j.table);
     for (const row of out) {
       for (const other of right) {
-        const lv = row[j.left] ?? row[j.left.split(".").pop() ?? ""];
-        const rv = other[j.right] ?? other[j.right.split(".").pop() ?? ""];
+        const lv = cellOf(row, j.left);
+        const rv = cellOf(other, j.right);
         const tenant = other.tenant;
         if (tenant && tenant.t === "str" && tenant.v !== host.tenant) continue;
+        if (!rowMatches(other, joinPreds, q, args, host)) continue;
         if (formatCell(lv) === formatCell(rv)) joined.push({ ...other, ...row });
       }
     }
@@ -176,6 +207,20 @@ function formatCell(v: RuntimeValue | undefined): string {
   if (v.t === "f64") return String(v.v);
   if (v.t === "i64") return v.v.toString();
   return "";
+}
+
+function valueHasSecret(v: RuntimeValue): boolean {
+  if (v.t === "secret") return true;
+  if (v.t === "slice") return v.v.some(valueHasSecret);
+  if (v.t === "record") return Object.values(v.v).some(valueHasSecret);
+  if (v.t === "result_ok" || v.t === "result_err") return valueHasSecret(v.v);
+  return false;
+}
+
+function netPayload(v: RuntimeValue): string {
+  if (v.t === "secret") return netPayload(v.v);
+  if (v.t === "str") return v.v;
+  return JSON.stringify(v);
 }
 
 function interpretFn(
@@ -294,10 +339,15 @@ function interpretFn(
       const connector = iargs[0]?.kind === "name" ? iargs[0].name : "unknown";
       const url = resolve(iargs[1]!, env, ssa, host);
       const body = iargs[2] ? resolve(iargs[2], env, ssa, host) : { t: "str" as const, v: "" };
+      const conn = mod.decls.find((d) => d.kind === "connector" && d.name === connector);
+      const allowSecrets = conn?.kind === "connector" ? conn.allowSecrets : false;
+      if ((valueHasSecret(url) || valueHasSecret(body)) && !allowSecrets) {
+        throw new Error(`secret payload rejected for connector '${connector}'`);
+      }
       host.net.push({
         connector,
-        url: url.t === "str" ? url.v : "",
-        body: body.t === "str" ? body.v : JSON.stringify(body),
+        url: url.t === "str" || url.t === "secret" ? netPayload(url) : "",
+        body: body.t === "str" || body.t === "secret" ? netPayload(body) : JSON.stringify(body),
       });
       produced = { t: "str", v: "ok" };
     } else if (op === "db.query") {

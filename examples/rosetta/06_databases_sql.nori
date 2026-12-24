@@ -24,7 +24,7 @@ query where_customer(customer: str) -> charges {
 }
 
 query join_customer() -> charges {
-  select id, customer, amount from charges where tenant = ctx.tenant join customers on customer = id
+  select id, customer, amount from charges where tenant = ctx.tenant and customers.tenant = ctx.tenant join customers on customer = id
 }
 
 query group_customer() -> charges {
@@ -62,7 +62,7 @@ fn filter_customer(cap charges: Table<charges>, customer: str) -> charges
 }
 
 @mode(mem=own, fx=db_read, conc=async)
-fn joined_charges(cap charges: Table<charges>) -> charges
+fn joined_charges(cap charges: Table<charges>, cap customers: Table<customers>) -> charges
 {
   %0 = db.query join_customer
   ret %0
