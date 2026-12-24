@@ -1,46 +1,40 @@
 # Nori v0.1
 
-Models emit flat SSA. Nori verifies caps, secrets, tenants, contracts, and queries, then emits `.nrb`+Wasm.
+AI-native flat-SSA language. Verifies caps, secrets, tenants, CFG/SSA, contracts, and queries; emits `.nrb`+Wasm.
 
 ## Files
-`.nori` source. `.nrb` magic `\0nori`, version `1`, LEB128, SHA-256 per function. Wasm covers numeric, fold, `phi`, `div.i64`/`rem.i64`, and pure `call`.
+`.nori` source. `.nrb` magic `\0nori`, v1, LEB128, SHA-256/fn. Wasm runs numeric, fold, `phi`, `div.i64`/`rem.i64`, and pure/recursive `call` with fuel sandboxing.
 
 ## Module
 `mod` `@intent` `cap` `schema` `table` `query` `frame` `route` `connector` `fn` `sim` `@compat`.
-Queries: `select`/`insert`/`upsert`, `where`/`join`/`group by`/`order by`/`limit`/`offset`, predicates `col = $p|ctx.tenant|lit`, JOIN `table.col`.
+Queries: `select|insert|upsert`, `where|join|group by|order by|limit|offset`; preds `col = $p|ctx.tenant|lit`; JOIN `table.col`.
 `connector { domain d allow_secrets true }`. `@mode(mem, fx, conc)` `@policy(timeout, retry, circuit_breaker)` `@durable`.
-`fn f(...) -> type` then `@pre`/`@post` then `{ instr* }`. `sim { @runs @seed @faults target durable }`.
+`fn f(...) -> T` `@pre/@post` `{ instr* }`. `sim { @runs @seed @faults target durable }`.
 
 ## Types
 `f64` `i64` `bool` `str` `secret<T>` `result<T,E>` `slice<T>` `frame` `Table<T>` `DbRead<T, tenant=ctx.tenant>` `LlmCap<cost, ms>` `Domain` schemas.
 
-## SSA
-Assign `%N` once; use after def. `ret`, `br label`, `br_if %c label`, `label name`. Loops use `phi`. `i64` literals may be negative. Predicates may use `table.col`.
-Ops: arithmetic, `phi`, `call`, `try`, `log`, `net.post`, `db.query`, `ai.infer<S>`, `slice.*`, `str.*`, `json.*`, `result.*`, `async.*`, `policy.retry`, `db.query_batch`, `stats.*`, `frame.*`, `hmac.sha256`, `webhook.verify`, `rag.retrieve`. `json.parse`/`str.base64_decode` return `result<str,str>`. Full list: `nori.gbnf`.
+## SSA & CFG
+Assign `%N` once; definitions dominate uses across CFG blocks. `ret`, `br label`, `br_if %c label`, `label name`. Loops/merges use `phi` (1 operand per reachable pred; forward before back-edges). `i64` allows negatives.
+Ops: math, `phi`, `call`, `try`, `log`, `net.post`, `db.query`, `db.query_batch`, `ai.infer<S>`, `slice.*`, `str.*`, `json.*`, `result.*`, `async.*`, `policy.retry`, `stats.*`, `frame.*`, `hmac.sha256`, `webhook.verify`, `rag.retrieve`. `json.parse`/`str.base64_decode` return `result<str,str>`. Grammar: `nori.gbnf`.
 
 ## Security
-- `fx=pure` bans `log`/`net.post`/`db.query`/`ai.infer`. `async.spawn`, `async.fanout`, `policy.retry`, and `slice.*` require the caller `fx` to subsume the callee.
-- Each queried table, including JOIN targets, needs `Table<T>` or `DbRead<T, tenant=ctx.tenant>`.
-- Domain caps match by name: `domain billing` needs `cap billing: Domain`.
-- `ai.infer` needs `cap: LlmCap<cost, ms>` with both `> 0`. Passed caps need `have >= need > 0`.
-- `secret<T>` taint survives assign, `phi`, strings, JSON, and queries. Declassify with `hmac.sha256` or `webhook.verify`. Secrets may cross `net.post` only with `allow_secrets true`.
-- Tenant tables need `tenant = ctx.tenant`. JOIN partners need `table.tenant = ctx.tenant` or a tenant join.
-- Structured queries only. Loop `db.query` is N+1; use `db.query_batch`.
+- `fx=pure` bans `log|net.post|db.query|ai.infer`. Indirect ops inherit callee `fx`, caps, and secret taint.
+- Every queried/joined table needs `Table<T>` or `DbRead<T, tenant=ctx.tenant>`. Domain caps match by name.
+- `ai.infer` needs `cap: LlmCap<cost, ms>` with `have >= need > 0`.
+- `secret<T>` taint survives assign, `phi`, `str.*`, `json.*`, and queries; only `hmac.sha256`/`webhook.verify` declassify. `net.post` needs `allow_secrets true`.
+- Tenant tables & JOIN partners need `tenant = ctx.tenant` or tenant join. No raw SQL; loop `db.query` is N+1.
 
 ## Contracts
-`@pre`/`@post`: `name|result|ret` `>=|<=|>|<|==|!=` `name|number`. `@pre` names params; `@post` may use `result`. Intervals checked statically; runtime enforces them. `@durable` journals steps. `@policy` sets timeout, retry, circuit breaker.
+`@pre/@post`: `id|result|ret >=|<=|>|<|==|!= id|num`. Static intervals use loop widening; runtime enforces contracts. `@durable` journals steps; `@policy` runs timeout/retry/breaker.
 
 ## Diagnostics
 `{status, severity, fn, instr, code, message, fix_hint, line, col, span?, fix?}`
 
-`E100_PARSE` syntax. `E200_UNKNOWN_NAME` unknown name. `E200_TYPE` type mismatch. `E200_UNKNOWN_CALL` unknown fn. `E200_ARITY` arity. `E200_UNKNOWN_LABEL` no label. `E210_SSA_REASSIGN` reassign. `E211_USE_BEFORE_DEF` use before def. `E212_DUPLICATE_LABEL` dup label. `E213_PHI_PREDS` phi preds. `E213_DUPLICATE_DECL` dup decl. `E214_MISSING_RET` no `ret`. `E230_CONTRACT_INVALID` bad contract. `E230_CONTRACT_UNSAT` contradictory `@pre`. `E231_CONTRACT_PRE_VIOLATED` call breaks `@pre`. `E232_CONTRACT_POST_VIOLATED` return breaks `@post`. `E233_DIV_BY_ZERO` divisor may be 0. `E300_EFFECT` effect exceeds `fx`. `E410_CAPABILITY_DENIED` missing or weak cap. `E420_SECRET_LEAK` secret leak. `E430_TENANT_ISOLATION` no tenant filter. `E501_UNKNOWN_COLUMN` bad query/col. `E502_SQL_INJECTION` raw SQL. `E510_DB_N_PLUS_ONE` query in a loop. `E610_BREAKING_SCHEMA` breaking `@compat`. `E710_AI_BUDGET_REQUIRED` `ai.infer` without `LlmCap`.
+`E100_PARSE` syntax. `E200_UNKNOWN_NAME` name. `E200_TYPE` type. `E200_UNKNOWN_CALL` callee. `E200_ARITY` arity. `E200_UNKNOWN_LABEL` label. `E210_SSA_REASSIGN` reassign. `E211_USE_BEFORE_DEF` dom/use. `E212_DUPLICATE_LABEL` dup label. `E213_PHI_PREDS` phi preds. `E213_DUPLICATE_DECL` dup decl. `E214_MISSING_RET` no ret. `E230_CONTRACT_INVALID` contract. `E230_CONTRACT_UNSAT` unsat. `E231_CONTRACT_PRE_VIOLATED` pre. `E232_CONTRACT_POST_VIOLATED` post. `E233_DIV_BY_ZERO` div0. `E300_EFFECT` fx. `E410_CAPABILITY_DENIED` cap. `E420_SECRET_LEAK` secret. `E430_TENANT_ISOLATION` tenant. `E501_UNKNOWN_COLUMN` col. `E502_SQL_INJECTION` SQL. `E510_DB_N_PLUS_ONE` N+1. `E610_BREAKING_SCHEMA` compat. `E710_AI_BUDGET_REQUIRED` LlmCap.
 
-## LLM loop
-`nori_check`; on error `nori_fix` from `fix_hint`; `nori_fmt`; then `nori_sim` or `nori_run`.
-CLI `check|fix|fmt|build|run|serve|sim`. MCP `nori_check|fix|fmt|inspect|compile|run|sim`.
-
-## Runtime
-`@pre`/`@post` fail with `E230_CONTRACT_PRE`/`E231_CONTRACT_POST`. `sim` is seeded. Durable journals keep 0 double-charges. `nori serve` persists tables and journals in SQLite.
-
-## Rosetta
-`examples/rosetta/`, `dataset.jsonl`, `repairs.jsonl`.
+## Tooling
+Loop: `nori_check` -> `nori_fix` -> `nori_fmt` -> `nori_sim|nori_run`.
+CLI: `check|fix|fmt|explain|lsp|build|run|serve|journal|sim|view|bench|compat|decode|hex`.
+MCP: `nori_check|fix|fmt|inspect|compile|run|sim`.
+Runtime: SQLite WAL + per-tenant idempotency + redaction. Rosetta: `examples/rosetta/`.

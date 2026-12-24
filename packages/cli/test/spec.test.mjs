@@ -75,10 +75,10 @@ function exampleSources() {
   return files.map((path) => readFileSync(path, "utf8"));
 }
 
-test("NORI-SPEC stays under 1500 conservative tokens and documents every core diagnostic", () => {
+test("NORI-SPEC stays at or under 1400 conservative tokens and documents every core diagnostic", () => {
   const spec = read("spec/NORI-SPEC.md");
   const tokens = conservativeCl100kTokens(spec);
-  assert.ok(tokens < 1500, `NORI-SPEC.md conservative token count ${tokens} is not under 1500`);
+  assert.ok(tokens <= 1400, `NORI-SPEC.md conservative token count ${tokens} exceeds 1400`);
   const codes = emittedDiagnosticCodes();
   assert.ok(codes.length >= 20, `expected the core diagnostic catalog, got ${codes.join(",")}`);
   for (const code of codes) {

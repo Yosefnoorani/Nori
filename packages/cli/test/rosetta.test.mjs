@@ -121,7 +121,7 @@ test("Rosetta dataset rows match source functions and check cleanly", () => {
 
 test("Rosetta repairs trigger the expected diagnostic and the fix checks clean", () => {
   const lines = readFileSync(resolve(dir, "repairs.jsonl"), "utf8").trim().split("\n");
-  assert.ok(lines.length >= 10 && lines.length <= 12);
+  assert.ok(lines.length >= 20, `expected >= 20 repair pairs, got ${lines.length}`);
   const required = [
     "E200_TYPE",
     "E212_DUPLICATE_LABEL",

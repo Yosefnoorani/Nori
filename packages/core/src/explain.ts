@@ -284,7 +284,7 @@ const CATALOG: readonly DiagnosticExplanation[] = [
     "causes": [
       "Declaring `fx=pure` on a function that logs, queries, or calls an effectful helper."
     ],
-    "fix": "Raise `@mode(fx=...)` to the minimal mode permitting the effect (e.g. `io`, `net`, `db_read`, `db_write`, `ai`).",
+    "fix": "Raise `@mode(fx=...)` to the minimal mode permitting the effect (e.g. `io`, `net`, `db_read`, `db_write`).",
     "example": {
       "broken": "@mode(mem=own, fx=pure, conc=simd)\nfn f(x: str) -> str { log x\n  ret x }",
       "fixed": "@mode(mem=own, fx=io, conc=simd)\nfn f(x: str) -> str { log x\n  ret x }"
@@ -357,13 +357,13 @@ const CATALOG: readonly DiagnosticExplanation[] = [
     "title": "Raw SQL string rejected",
     "category": "database",
     "severity": "error",
-    "summary": "Nori forbids raw SQL strings (`sql.raw`); all queries must be structured `query` declarations.",
+    "summary": "Nori forbids raw SQL strings passed to `db.query`; all queries must be structured `query` declarations.",
     "causes": [
-      "Calling `sql.raw` with dynamic or literal SQL."
+      "Passing a raw SQL string literal directly to `db.query` instead of a declared query name."
     ],
-    "fix": "Replace `sql.raw` with a typed `query` declaration and invoke it with `db.query`.",
+    "fix": "Replace `db.query` with a typed `query` declaration and invoke it with `db.query`.",
     "example": {
-      "broken": "%0 = sql.raw \"SELECT * FROM Invoice\"",
+      "broken": "%0 = db.query \"SELECT * FROM Invoice\"",
       "fixed": "%0 = db.query list_invoices"
     }
   },
@@ -407,7 +407,7 @@ const CATALOG: readonly DiagnosticExplanation[] = [
       "Missing `cap llm: LlmCap<max_cost=...>` parameter.",
       "Setting `max_cost <= 0`."
     ],
-    "fix": "Add `cap llm: LlmCap<max_cost=0.05>` (or higher) and ensure `@mode(fx=ai)`.",
+    "fix": "Add `cap llm: LlmCap<max_cost=0.05>` (or higher) and ensure `@mode(fx=net)`.",
     "example": {
       "broken": "fn ask(prompt: str) -> str { %0 = ai.infer prompt\n  ret %0 }",
       "fixed": "fn ask(cap llm: LlmCap<max_cost=0.05>, prompt: str) -> str { %0 = ai.infer llm prompt\n  ret %0 }"

@@ -1,31 +1,34 @@
 # Nori v0.1
 
-> AI-native language: models write flat SSA, Nori verifies capabilities, secrets, tenants, contracts, and queries, then emits `.nrb` + Wasm.
+> AI-native language: models write flat SSA, Nori verifies capabilities, secrets, tenants, CFG/SSA dominance, contracts, and queries, then emits `.nrb` + Wasm.
 
 ## Use
 - Source `.nori`, binary `.nrb` (`\0nori`)
-- CLI: `nori check|fix|fmt|build|run|serve|sim|view|bench|compat|decode|hex`
+- CLI: `nori check|fix|fmt|explain|lsp|build|run|serve|journal|sim|view|bench|compat|decode|hex`
 - `nori check --json` or `nori check --format sarif`
+- `nori explain <CODE|--list> [--json]` explains any diagnostic with causes and fix examples
+- `nori lsp` starts the zero-dependency stdio LSP server (diagnostics, quickfix/fixAll, format, hover)
 - `nori fix <file> [--write]`, `nori fmt <file> [--check|--write]`
 - `nori run <file> [--fn name] [--db path] [--tenant id] [--idempotency-key key]`
-- `nori serve <file> [--port 3000] [--db ./nori.db]`
+- `nori serve <file> [--port 3000] [--db ./nori.db]`, `nori journal list|inspect --db <path>`
 - MCP `nori-mcp`: `nori_spec`, `nori_check`, `nori_fix`, `nori_fmt`, `nori_inspect`, `nori_compile`, `nori_run`, `nori_sim`, `nori_build_and_run`, `nori_simulate`, `nori_human_view`
 
 ## Closed loop
 1. `nori_check` the module.
-2. On error, `nori_fix`, then repair from `diagnostics[].fix_hint`.
+2. On error, `nori_fix`, inspect `nori explain <code>` if needed, and repair from `diagnostics[].fix_hint`.
 3. `nori_fmt`, then `nori_sim` or `nori_run`.
 
 ## Rules models must obey
-- One assignment per `%N`; use after def; every function has `ret`
-- `fx=pure` cannot `log` / `net.post` / `db.query` / `ai.infer`
+- One assignment per `%N`; defs must dominate uses across CFG blocks; every function has `ret`
+- `phi` nodes in merge/loop-header blocks take 1 operand per reachable predecessor (forward preds first, back-edges after)
+- `fx=pure` cannot `log` / `net.post` / `db.query` / `ai.infer`; indirect ops inherit callee effects
 - Table and JOIN access needs an explicit `Table` or `DbRead` cap
 - Domain caps match the connector domain name
-- `secret<T>` stays tainted until `hmac.sha256` or `webhook.verify`
+- `secret<T>` stays tainted across transforms/`phi`/queries until `hmac.sha256` or `webhook.verify`
 - Tenant tables, including JOIN partners, require `tenant = ctx.tenant`
 - Queries are structured; never pass raw SQL
 - `ai.infer<Schema>` needs `cap llm: LlmCap<max_cost, timeout>` with positive budgets
-- `@pre` / `@post` are static comparisons; `@post` may name `result`
+- `@pre` / `@post` are static comparisons with sound loop interval widening; `@post` may name `result`
 - Diagnostics include `code`, `fix_hint`, `line`, and `col`
 
 ## Spec
