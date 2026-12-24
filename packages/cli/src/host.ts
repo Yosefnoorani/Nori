@@ -247,9 +247,26 @@ export class SqliteRuntimeHost {
     return tables;
   }
 
+  private readonly snapshots = new WeakMap<HostState, Map<string, string[]>>();
+
+  private snapshotTenantRows(tables: Record<string, Array<Record<string, RuntimeValue>>>, tenant: string): Map<string, string[]> {
+    const snap = new Map<string, string[]>();
+    for (const [table, rows] of Object.entries(tables)) {
+      const encoded: string[] = [];
+      for (const rec of rows) {
+        const t = rec.tenant?.t === "str" ? rec.tenant.v : tenant;
+        if (t !== tenant) continue;
+        encoded.push(encodeRuntimeValue({ t: "record", v: rec }));
+      }
+      snap.set(table, encoded);
+    }
+    return snap;
+  }
+
   hostState(mod: ModuleAst, tenant: string, extras?: Partial<HostState>): HostState {
+    const tables = this.loadTables(mod);
     const host: HostState = {
-      tables: this.loadTables(mod),
+      tables,
       logs: [],
       tenant,
       net: [],
@@ -264,26 +281,86 @@ export class SqliteRuntimeHost {
     if (extras?.breakerCooldownMs !== undefined) host.breakerCooldownMs = extras.breakerCooldownMs;
     if (extras?.httpTransport) host.httpTransport = extras.httpTransport;
     if (extras?.netHandler) host.netHandler = extras.netHandler;
+    this.snapshots.set(host, this.snapshotTenantRows(tables, tenant));
     return host;
   }
 
   flush(host: HostState): void {
+    const snap = this.snapshots.get(host);
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const existingByTable = new Map<string, string[]>();
+      if (snap) {
+        const existingRows = this.db
+          .prepare("SELECT table_name, row_json FROM _nori_tables WHERE tenant = ? ORDER BY table_name, row_idx")
+          .all(host.tenant) as Array<{ table_name: string; row_json: string }>;
+        for (const r of existingRows) {
+          if (!existingByTable.has(r.table_name)) existingByTable.set(r.table_name, []);
+          existingByTable.get(r.table_name)!.push(r.row_json);
+        }
+      }
+
+      const nextByTable = new Map<string, string[]>();
+      const allTables = new Set<string>([...Object.keys(host.tables), ...existingByTable.keys()]);
+      for (const table of allTables) {
+        const after: string[] = [];
+        for (const rec of host.tables[table] ?? []) {
+          const tenant = rec.tenant?.t === "str" ? rec.tenant.v : host.tenant;
+          if (tenant !== host.tenant) continue;
+          after.push(encodeRuntimeValue({ t: "record", v: rec }));
+        }
+        if (!snap) {
+          nextByTable.set(table, after);
+          continue;
+        }
+        const before = snap.get(table) ?? [];
+        const current = [...(existingByTable.get(table) ?? [])];
+        // Build multiset diff (before -> after) so concurrent inserts by other hosts are never lost.
+        const beforeCount = new Map<string, number>();
+        for (const row of before) beforeCount.set(row, (beforeCount.get(row) ?? 0) + 1);
+        const afterCount = new Map<string, number>();
+        for (const row of after) afterCount.set(row, (afterCount.get(row) ?? 0) + 1);
+
+        // Remove rows that were in our snapshot but removed by this host.
+        const toRemove = new Map<string, number>();
+        for (const [row, count] of beforeCount) {
+          const remain = afterCount.get(row) ?? 0;
+          if (count > remain) toRemove.set(row, count - remain);
+        }
+        const merged: string[] = [];
+        for (const row of current) {
+          const rem = toRemove.get(row) ?? 0;
+          if (rem > 0) {
+            toRemove.set(row, rem - 1);
+            continue;
+          }
+          merged.push(row);
+        }
+        // Append rows added/updated by this host (deduping identical idempotent inserts).
+        const mergedCount = new Map<string, number>();
+        for (const row of merged) mergedCount.set(row, (mergedCount.get(row) ?? 0) + 1);
+        for (const row of after) {
+          const prev = beforeCount.get(row) ?? 0;
+          const cur = afterCount.get(row) ?? 0;
+          if (cur > prev) {
+            beforeCount.set(row, prev + 1);
+            merged.push(row);
+          }
+        }
+        nextByTable.set(table, merged);
+      }
+
       this.db.prepare("DELETE FROM _nori_tables WHERE tenant = ?").run(host.tenant);
       const insert = this.db.prepare(
         "INSERT INTO _nori_tables (table_name, tenant, row_idx, row_json) VALUES (?, ?, ?, ?)",
       );
-      for (const [table, rows] of Object.entries(host.tables)) {
-        let idx = 0;
-        for (const rec of rows) {
-          const tenant = rec.tenant?.t === "str" ? rec.tenant.v : host.tenant;
-          if (tenant !== host.tenant) continue;
-          insert.run(table, tenant, idx, encodeRuntimeValue({ t: "record", v: rec }));
-          idx += 1;
-        }
+      for (const [table, rows] of nextByTable) {
+        rows.forEach((rowJson, idx) => {
+          insert.run(table, host.tenant, idx, rowJson);
+        });
       }
       this.db.exec("COMMIT");
+      this.snapshots.set(host, nextByTable);
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
