@@ -16,7 +16,7 @@
   "scripts": {
     "build": "npm run build -w @nori/core && npm run build -w @nori/cli && npm run build -w @nori/mcp && npm run build -w @nori/playground",
     "build:core": "npm run build -w @nori/core",
-    "test": "npm run build:core && npm run test -w @nori/core && npm run build -w @nori/cli && npm run test -w @nori/cli && npm run build -w @nori/mcp && npm run test -w @nori/mcp",
+    "test": "npm run build:core && npm run build -w @nori/cli && npm run build -w @nori/mcp && npm run test -w @nori/core && npm run test -w @nori/cli && npm run test -w @nori/mcp",
     "bench": "npm run build:core && node benchmarks/run.mjs",
     "playground": "npm run dev -w @nori/playground",
     "nori": "node packages/cli/dist/main.js",

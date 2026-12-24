@@ -10,7 +10,7 @@ Nori is an AI-native programming language. Models write flat SSA; the same zero-
 | CLI `nori` | `packages/cli` |
 | MCP server `nori-mcp` | `packages/mcp` |
 | Browser playground | `apps/playground` |
-| Spec (&lt;1,500 tokens), GBNF, `llms.txt` | `spec/` |
+| Spec (1,319 tokens, &le;1,400 budget), GBNF, `llms.txt` | `spec/` |
 | Examples | `examples/*.nori` |
 | Cross-language Rosetta library | `examples/rosetta/` |
 
@@ -31,11 +31,16 @@ node packages/cli/dist/main.js build examples/01-numeric.nori -o /tmp/numeric.nr
 node packages/cli/dist/main.js run examples/01-numeric.nori --fn taxed
 node packages/cli/dist/main.js sim examples/02-billing.nori
 node packages/cli/dist/main.js view examples/02-billing.nori
+node packages/cli/dist/main.js explain E213_PHI_PREDS
+node packages/cli/dist/main.js lsp
+node packages/cli/dist/main.js fix examples/05-break-secret.nori
+node packages/cli/dist/main.js fmt --check examples/01-numeric.nori
+node packages/cli/dist/main.js serve examples/02-billing.nori --port 3000 --db ./nori.db
 ```
 
 ## Language pillars
 
-- Flat SSA with `@mode`, `@pre`/`@post`, `@policy`, `@durable`, `@compat`
+- Flat SSA with CFG/dominator verification, `phi` predecessor checks, loop interval widening, `@mode`, `@pre`/`@post`, `@policy`, `@durable`, `@compat`
 - Object capabilities (`cap`), `secret<T>` taint, tenant isolation
 - Structured queries (no raw SQL), N+1 detection, AI budget caps
 - `.nrb` binary: magic `\0nori`, LEB128, SHA-256 per function, lossless round-trip
@@ -46,17 +51,29 @@ node packages/cli/dist/main.js view examples/02-billing.nori
 
 ## Measured benchmarks
 
-Measured on this machine with `npm run bench` (Node 22):
+Measured on this machine with `npm run bench` (Node 24, `2026-12-24`):
 
 | Metric | Result | Target |
 |---|---|---|
-| Compile median (`01-numeric.nori`) | **0.427 ms** | &lt;20 ms |
-| Incremental hash-cache recompile | **0.001 ms** | &lt;2 ms |
-| Wasm `taxed` (200k calls, module already instantiated) | **0.022 µs/call** | report |
-| JS baseline `taxed` | **0.008 µs/call** | report |
-| 10,000-run durable fault sim | **3.171 ms**, **0** double-charges | &lt;1 s, 0 doubles |
+| Compile median (`01-numeric.nori`) | **0.277 ms** (min **0.190 ms**) | <20 ms |
+| Incremental whole-file cache hit | **0.001 ms** | <2 ms |
+| 20-fn partial edit incremental | **0.172 ms** vs 0.833 ms cold (**4.852×**) | ≥2.5× |
+| 50-fn partial edit incremental | **0.231 ms** vs 1.754 ms cold (**7.606×**) | ≥4× |
+| `.nrb` encode/decode round-trip | **0.334 ms** (min **0.278 ms**) | report |
+| Wasm `taxed` (200k calls, instantiated) | **0.017 µs/call** (JS: 0.006 µs/call) | report |
+| Wasm `sum_to(1000)` loop | **27.746 µs** vs interpreter 526.857 µs (**18.988×**) | >1× |
+| Wasm cached instantiate | **0.012 ms** (cold: 0.019 ms) | cache reuse |
+| 10,000-run durable fault sim | **2.311 ms**, **0** double-charges | <1 s, 0 doubles |
 
-Wasm is real and correct (`taxed(10, 0.2) = 12`). For this tiny kernel the JS baseline is faster because each Wasm call still crosses the JS/Wasm boundary; the point of the emitter is a verified binary artifact, not beating a two-add JS function.
+## Verification status
+
+- **Tests:** **128/128 passed** (`@nori/core`: 86, `@nori/cli`: 39, `@nori/mcp`: 3)
+- **Diagnostics:** 26 emitted `E100`–`E710` codes with 1:1 coverage across `verifier`/`cfg`/`contracts`, `explain.ts`, `nori explain`, and `spec/NORI-SPEC.md`
+- **Rosetta repairs:** 20 verified diagnostic-repair pairs in `examples/rosetta/repairs.jsonl`
+- **CLI commands:** `check`, `fix`, `fmt`, `explain`, `lsp`, `build`, `run`, `serve`, `journal`, `sim`, `view`, `bench`, `compat`, `decode`, `hex`
+- **MCP tools (11):** `nori_spec`, `nori_check`, `nori_fix`, `nori_fmt`, `nori_inspect`, `nori_compile`, `nori_run`, `nori_sim`, `nori_build_and_run`, `nori_simulate`, `nori_human_view`
+
+Wasm is real and correct (`taxed(10, 0.2) = 12`). For the tiny `taxed` kernel the JS baseline is faster because each call crosses the JS/Wasm boundary; on the `sum_to(1000)` loop Wasm is **18.988×** faster than the interpreter.
 
 ## Drop-in integration
 
