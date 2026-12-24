@@ -7,6 +7,7 @@ export * from "./sha256.js";
 export * from "./nrb.js";
 export * from "./compat.js";
 export * from "./verifier.js";
+export * from "./cfg.js";
 export * from "./contracts.js";
 export * from "./wasm.js";
 export * from "./runtime.js";

@@ -1,4 +1,5 @@
 import type { Contract, FnNode, Instr, Operand } from "./ast.js";
+import { buildCfg, computeDominators, loopHeaderBlocks } from "./cfg.js";
 import { diag, type Diagnostic } from "./diagnostics.js";
 
 export interface Interval {
@@ -89,6 +90,19 @@ export function intervalFromContracts(contracts: Contract[], name: string): Inte
 export function requiredInterval(parsed: ParsedContract): Interval | null {
   if (parsed.rightNum === null) return null;
   return applyBound(unbounded(), parsed.op, parsed.rightNum);
+}
+
+
+export function widenInterval(prev: Interval, next: Interval): Interval {
+  const lo = next.lo < prev.lo ? Number.NEGATIVE_INFINITY : prev.lo;
+  const hi = next.hi > prev.hi ? Number.POSITIVE_INFINITY : prev.hi;
+  const loOpen = lo === Number.NEGATIVE_INFINITY
+    ? true
+    : (next.lo === prev.lo ? prev.loOpen && next.loOpen : prev.loOpen);
+  const hiOpen = hi === Number.POSITIVE_INFINITY
+    ? true
+    : (next.hi === prev.hi ? prev.hiOpen && next.hiOpen : prev.hiOpen);
+  return { lo, hi, loOpen, hiOpen };
 }
 
 export function strictlyDisjoint(a: Interval, b: Interval): boolean {
@@ -246,24 +260,39 @@ export function analyzeIntervals(fn: FnNode): { params: Map<string, Interval>; s
       case "abs.f64": return absIv(a);
       case "clamp.f64": return clampIv(a, b, c);
       case "phi": {
-        let iv = a;
-        for (let i = 1; i < ins.args.length; i++) {
-          iv = hull(iv, operandInterval(ins.args[i]!, params, ssa));
+        // Treat unvisited SSA back-edge operands as bottom (ignore in join) so
+        // warm-up iterations start from the entry value instead of poisoning to unbounded.
+        let iv: Interval | null = null;
+        for (let i = 0; i < ins.args.length; i++) {
+          const arg = ins.args[i]!;
+          if (arg.kind === "ssa" && !ssa.has(arg.index)) continue;
+          const cur = operandInterval(arg, params, ssa);
+          iv = iv === null ? cur : hull(iv, cur);
         }
-        return iv;
+        return iv ?? unbounded();
       }
       default: return unbounded();
     }
   };
 
+  const cfg = buildCfg(fn);
+  const domInfo = computeDominators(cfg);
+  const headers = loopHeaderBlocks(cfg, domInfo);
+  const widenAfter = 3;
+
   let changed = true;
   let guard = 0;
   while (changed && guard++ < 32) {
     changed = false;
-    for (const ins of fn.body) {
+    for (let i = 0; i < fn.body.length; i++) {
+      const ins = fn.body[i]!;
       if (ins.kind !== "assign") continue;
-      const next = evalAssign(ins);
+      let next = evalAssign(ins);
       const prev = ssa.get(ins.dest);
+      // Apply interval widening at loop-header phis after warm-up iterations so loops converge soundly.
+      if (prev && ins.op === "phi" && headers.has(cfg.instrToBlock[i]!) && guard >= widenAfter) {
+        next = widenInterval(prev, next);
+      }
       if (!prev || !sameInterval(prev, next)) {
         ssa.set(ins.dest, next);
         changed = true;

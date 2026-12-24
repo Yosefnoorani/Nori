@@ -2,6 +2,7 @@ import type {
   FnNode, Instr, ModuleAst, Operand, Opcode, ParamNode, QueryNode, TableNode, TopLevel, TypeNode,
 } from "./ast.js";
 import { isSecretType, typeToString, typesEqual, unwrapSecret } from "./ast.js";
+import { buildCfg, computeDominators, dominates, loopHeaderBlocks, verifyCfgAndSsa } from "./cfg.js";
 import { checkCompat } from "./compat.js";
 import { diag, failResult, okResult, type CheckResult, type Diagnostic } from "./diagnostics.js";
 import { attachFixes } from "./fixmeta.js";
@@ -401,12 +402,15 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
   const defined = new Set<number>();
   const tables = grantedTables(fn);
   const domains = grantedDomains(fn);
+  const cfg = buildCfg(fn);
+  const domInfo = computeDominators(cfg);
+  const loopHeaders = loopHeaderBlocks(cfg, domInfo);
   const ranges = loopRanges(fn);
   const labels = new Set<string>();
-  const laterDefs = new Set<number>();
-  for (const ins of fn.body) {
-    if (ins.kind === "assign") laterDefs.add(ins.dest);
-    if (ins.kind !== "label") continue;
+  const laterDefs = new Map<number, number>();
+  fn.body.forEach((ins, i) => {
+    if (ins.kind === "assign" && !laterDefs.has(ins.dest)) laterDefs.set(ins.dest, cfg.instrToBlock[i]!);
+    if (ins.kind !== "label") return;
     if (labels.has(ins.name)) {
       out.push(diag({
         fn: fn.name, instr: null, code: "E212_DUPLICATE_LABEL",
@@ -416,7 +420,7 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
       }));
     }
     labels.add(ins.name);
-  }
+  });
 
   const handleOp = (op: string, args: Operand[], schema: string | undefined, dest: number | null, line: number, idx: number) => {
     checkEffect(fn, op, line, dest, out);
@@ -428,8 +432,15 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
       if ((op === "slice.map" || op === "slice.filter" || op === "slice.flat_map" || op === "slice.group_by" || op === "slice.any" || op === "slice.all" || op === "slice.reduce" || op === "async.spawn" || op === "async.fanout" || op === "policy.retry") && a.kind === "name" && sym.fns.has(a.name)) {
         return null;
       }
-      if (op === "phi" && i === 1 && a.kind === "ssa" && !ssa.has(a.index) && laterDefs.has(a.index)) {
-        return { type: prim("f64", a.line), secret: false, isCap: false };
+      if (op === "phi" && i >= 1 && a.kind === "ssa" && !ssa.has(a.index) && laterDefs.has(a.index)) {
+        const phiBlock = cfg.instrToBlock[idx]!;
+        if (loopHeaders.has(phiBlock)) {
+          const backPreds = cfg.blocks[phiBlock]!.preds.filter((p) => domInfo.reachable.has(p) && dominates(domInfo, phiBlock, p));
+          const defBlock = laterDefs.get(a.index)!;
+          if (backPreds.some((p) => dominates(domInfo, defBlock, p))) {
+            return { type: prim("f64", a.line), secret: false, isCap: false };
+          }
+        }
       }
       return resolveOperand(a, env, ssa, fn, dest, out);
     });
@@ -975,6 +986,8 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
       }
     }
   }
+
+  verifyCfgAndSsa(fn, cfg, domInfo, out);
 
   const intervals = analyzeIntervals(fn);
   for (const ins of fn.body) {
