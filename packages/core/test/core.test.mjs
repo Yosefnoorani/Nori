@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -23,6 +23,8 @@ import {
   NRB_MAGIC,
   applyFixes,
   checkCompatModules,
+  verifyModule,
+  astCanonical,
 } from "../dist/index.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -1042,3 +1044,273 @@ fn post(cap billing: Domain, body: str) -> str {
   assert.match(opened.error ?? "", /circuit breaker open/);
   assert.equal(thirdCalls, 0);
 });
+
+test("contract validation rejects invalid, unsat, pre, and post violations", () => {
+  const invalid = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f(x: f64) -> f64
+  @pre y >= 0.0
+{
+  ret x
+}
+`);
+  assert.ok(invalid.diagnostics.some((d) => d.code === "E230_CONTRACT_INVALID"), JSON.stringify(invalid.diagnostics));
+
+  const unsat = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f(x: f64) -> f64
+  @pre x > 10.0
+  @pre x < 5.0
+{
+  ret x
+}
+`);
+  assert.ok(unsat.diagnostics.some((d) => d.code === "E230_CONTRACT_UNSAT"), JSON.stringify(unsat.diagnostics));
+
+  const pre = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn taxed(amount: f64, rate: f64) -> f64
+  @pre amount >= 0.0
+{
+  %0 = mul.f64 amount rate
+  %1 = add.f64 amount %0
+  ret %1
+}
+@mode(mem=own, fx=pure, conc=async)
+fn wrap() -> f64 {
+  %0 = call taxed -1.0 0.1
+  ret %0
+}
+`);
+  assert.ok(pre.diagnostics.some((d) => d.code === "E231_CONTRACT_PRE_VIOLATED"), JSON.stringify(pre.diagnostics));
+  const preDiag = pre.diagnostics.find((d) => d.code === "E231_CONTRACT_PRE_VIOLATED");
+  assert.equal(typeof preDiag.fix_hint, "string");
+  assert.ok(preDiag.fix_hint.length > 0);
+
+  const post = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f() -> f64
+  @post result >= 0.0
+{
+  ret -5.0
+}
+`);
+  assert.ok(post.diagnostics.some((d) => d.code === "E232_CONTRACT_POST_VIOLATED"), JSON.stringify(post.diagnostics));
+
+  const proven = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f(x: f64) -> f64
+  @pre x >= 0.0
+  @post result >= 0.0
+{
+  %0 = add.f64 x 1.0
+  ret %0
+}
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(x: f64) -> f64
+  @pre x >= 0.0
+{
+  %0 = call f x
+  ret %0
+}
+`);
+  assert.equal(proven.status, "ok", JSON.stringify(proven.diagnostics));
+});
+
+test("SSA and IR invariants reject phi mismatch, duplicate labels, duplicate decls, missing ret, and weak LlmCap", () => {
+  const phiDirect = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f() -> f64 {
+  %0 = add.f64 1.0 2.0
+  %1 = add.i64 1 2
+  %2 = phi %0 %1
+  ret %2
+}
+`);
+  assert.ok(phiDirect.diagnostics.some((d) => d.code === "E200_TYPE"), JSON.stringify(phiDirect.diagnostics));
+
+  const phiBack = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f(n: i64) -> i64 {
+  label head
+  %0 = phi 0 %2
+  %1 = add.i64 %0 1
+  %2 = add.f64 1.0 2.0
+  %3 = eq.i64 %1 3
+  br_if %3 done
+  %4 = eq.i64 0 0
+  br_if %4 head
+  label done
+  ret %0
+}
+`);
+  assert.ok(phiBack.diagnostics.some((d) => d.code === "E200_TYPE"), JSON.stringify(phiBack.diagnostics));
+
+  const dupLabel = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f() -> f64 {
+  label again
+  %0 = add.f64 1.0 2.0
+  label again
+  ret %0
+}
+`);
+  assert.ok(dupLabel.diagnostics.some((d) => d.code === "E212_DUPLICATE_LABEL"), JSON.stringify(dupLabel.diagnostics));
+
+  const dupDecl = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f() -> f64 { ret 1.0 }
+@mode(mem=own, fx=pure, conc=async)
+fn f() -> f64 { ret 2.0 }
+`);
+  assert.ok(dupDecl.diagnostics.some((d) => d.code === "E213_DUPLICATE_DECL"), JSON.stringify(dupDecl.diagnostics));
+
+  const missingRet = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f() -> f64 {
+  %0 = add.f64 1.0 2.0
+}
+`);
+  assert.ok(missingRet.diagnostics.some((d) => d.code === "E214_MISSING_RET"), JSON.stringify(missingRet.diagnostics));
+
+  const weakDirect = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn callee(cap llm: LlmCap<0.02, 3000>) -> f64 { ret 1.0 }
+@mode(mem=own, fx=pure, conc=async)
+fn caller(cap llm: LlmCap<0.01, 1000>) -> f64 {
+  %0 = call callee llm
+  ret %0
+}
+`);
+  assert.ok(weakDirect.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"), JSON.stringify(weakDirect.diagnostics));
+
+  const strongDirect = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn callee(cap llm: LlmCap<0.02, 3000>) -> f64 { ret 1.0 }
+@mode(mem=own, fx=pure, conc=async)
+fn caller(cap llm: LlmCap<0.05, 5000>) -> f64 {
+  %0 = call callee llm
+  ret %0
+}
+`);
+  assert.equal(strongDirect.status, "ok", JSON.stringify(strongDirect.diagnostics));
+
+  const weakIndirect = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn callee(cap llm: LlmCap<0.02, 3000>) -> f64 { ret 1.0 }
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(cap llm: LlmCap<0.01, 1000>) -> f64 {
+  %0 = async.spawn callee
+  ret %0
+}
+`);
+  assert.ok(weakIndirect.diagnostics.some((d) => d.code === "E410_CAPABILITY_DENIED"), JSON.stringify(weakIndirect.diagnostics));
+
+  const strongIndirect = checkSource(`mod t
+@mode(mem=own, fx=pure, conc=async)
+fn callee(cap llm: LlmCap<0.02, 3000>) -> f64 { ret 1.0 }
+@mode(mem=own, fx=pure, conc=async)
+fn wrap(cap llm: LlmCap<0.05, 5000>) -> f64 {
+  %0 = async.spawn callee
+  ret %0
+}
+`);
+  assert.equal(strongIndirect.status, "ok", JSON.stringify(strongIndirect.diagnostics));
+});
+
+function skipNrbString(bytes, offset) {
+  let n = 0;
+  let shift = 0;
+  let i = offset;
+  while (i < bytes.length) {
+    const byte = bytes[i++];
+    n += (byte & 0x7f) * 2 ** shift;
+    if ((byte & 0x80) === 0) break;
+    shift += 7;
+  }
+  return i + n;
+}
+
+test("nrb lossless round-trip covers every example, negative i64, and rejects corrupt buffers", () => {
+  const files = [
+    ...readdirSync(resolve(root, "examples")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples", f)),
+    ...readdirSync(resolve(root, "examples/rosetta")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples/rosetta", f)),
+  ].sort();
+  assert.ok(files.length >= 15);
+  for (const file of files) {
+    const src = readFileSync(file, "utf8");
+    const parsed = parse(src);
+    assert.equal(parsed.diagnostics.length, 0, file + " " + JSON.stringify(parsed.diagnostics));
+    assert.ok(parsed.ast);
+    const enc1 = encodeNrb(parsed.ast);
+    const enc2 = encodeNrb(parsed.ast);
+    assert.deepEqual(enc1.hashes, enc2.hashes, file);
+    const dec = decodeNrb(enc1.bytes);
+    assert.equal(astCanonical(dec), astCanonical(parsed.ast), file);
+    const original = verifyModule(parsed.ast);
+    const decoded = verifyModule(dec);
+    assert.equal(decoded.status, original.status, file + " " + JSON.stringify(decoded.diagnostics));
+    if (!file.includes("break-")) {
+      assert.equal(decoded.status, "ok", file + " " + JSON.stringify(decoded.diagnostics));
+    }
+    const rt = roundTripNrb(src);
+    assert.equal(rt.ok, true, file + " " + rt.error);
+  }
+
+  const negSrc = `mod t
+@mode(mem=own, fx=pure, conc=async)
+fn f() -> i64 {
+  %0 = add.i64 -9223372036854775807 -3
+  ret %0
+}
+`;
+  const negParsed = parse(negSrc);
+  assert.equal(negParsed.diagnostics.length, 0, JSON.stringify(negParsed.diagnostics));
+  const negEnc = encodeNrb(negParsed.ast);
+  const negDec = decodeNrb(negEnc.bytes);
+  assert.equal(astCanonical(negDec), astCanonical(negParsed.ast));
+  const add = negDec.decls.find((d) => d.kind === "fn").body.find((ins) => ins.kind === "assign");
+  assert.equal(add.args[0].kind, "i64");
+  assert.equal(add.args[0].value, -9223372036854775807n);
+  assert.equal(add.args[1].value, -3n);
+
+  const sample = parse(ex("01-numeric.nori")).ast;
+  const bytes = encodeNrb(sample).bytes;
+  assert.throws(() => decodeNrb(bytes.subarray(0, Math.max(8, Math.floor(bytes.length / 2)))), /truncated|uleb128|nrb/);
+  const trailing = new Uint8Array(bytes.length + 1);
+  trailing.set(bytes);
+  trailing[bytes.length] = 0xff;
+  assert.throws(() => decodeNrb(trailing), /trailing bytes/);
+
+  const tampered = bytes.slice();
+  let off = 6;
+  off = skipNrbString(tampered, off);
+  off = skipNrbString(tampered, off);
+  off = skipNrbString(tampered, off);
+  let n = 0;
+  let shift = 0;
+  while (off < tampered.length) {
+    const byte = tampered[off++];
+    n += (byte & 0x7f) * 2 ** shift;
+    if ((byte & 0x80) === 0) break;
+    shift += 7;
+  }
+  let foundHash = false;
+  for (let d = 0; d < n; d++) {
+    const tag = tampered[off++];
+    if (tag === 8) {
+      tampered[off] ^= 0xff;
+      foundHash = true;
+      break;
+    }
+    if (tag === 1 || tag === 2) {
+      off = skipNrbString(tampered, off);
+      while (off < tampered.length && (tampered[off++] & 0x80) !== 0) { /* skip line uleb */ }
+    } else {
+      break;
+    }
+  }
+  assert.equal(foundHash, true);
+  assert.throws(() => decodeNrb(tampered), /hash mismatch/);
+});
+

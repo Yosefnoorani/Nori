@@ -242,7 +242,7 @@ export function decodeFunctionPayload(bytes: Uint8Array): FnNode {
   const bn = r.uleb();
   const body: Instr[] = [];
   for (let i = 0; i < bn; i++) body.push(readInstr(r));
-  return {
+  const fn: FnNode = {
     kind: "fn",
     name,
     intent: intentRaw === "" ? null : intentRaw,
@@ -256,6 +256,8 @@ export function decodeFunctionPayload(bytes: Uint8Array): FnNode {
     line: r.uleb(),
     source: r.str(),
   };
+  if (r.remaining !== 0) throw new Error("nrb: unexpected trailing bytes in function payload");
+  return fn;
 }
 
 function writeSchema(w: ByteWriter, s: SchemaNode): void {
@@ -497,6 +499,7 @@ export function decodeNrb(bytes: Uint8Array): ModuleAst {
   const n = r.uleb();
   const decls: TopLevel[] = [];
   for (let i = 0; i < n; i++) decls.push(readDecl(r));
+  if (r.remaining !== 0) throw new Error("nrb: unexpected trailing bytes");
   return { kind: "module", name, intent: intentRaw === "" ? null : intentRaw, decls, source };
 }
 

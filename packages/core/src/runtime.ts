@@ -125,12 +125,12 @@ function asBool(v: RuntimeValue): boolean {
 }
 
 function evalContract(expr: string, env: Map<string, RuntimeValue>, result: RuntimeValue | null): boolean {
-  const m = expr.trim().match(/^([A-Za-z0-9_.]+)\s*(>=|<=|>|<|==)\s*([A-Za-z0-9_.+-]+)$/);
+  const m = expr.trim().match(/^([A-Za-z0-9_.]+)\s*(>=|<=|==|!=|>|<)\s*([A-Za-z0-9_.+-]+)$/);
   if (!m) return true;
   const leftName = m[1]!;
   const op = m[2]!;
   const rightRaw = m[3]!;
-  const left = leftName === "result" ? result : env.get(leftName) ?? null;
+  const left = leftName === "result" || leftName === "ret" ? result : env.get(leftName) ?? null;
   if (!left) return true;
   const rightVal = env.get(rightRaw);
   const l = asNumber(left);
@@ -139,6 +139,7 @@ function evalContract(expr: string, env: Map<string, RuntimeValue>, result: Runt
   if (op === ">=") return l >= r;
   if (op === "<") return l < r;
   if (op === "<=") return l <= r;
+  if (op === "!=") return l !== r;
   return l === r;
 }
 

@@ -133,6 +133,11 @@ export function lex(source: string): Token[] {
       tokens.push({ kind: "cmp", value: "==", line: startLine, col: startCol });
       continue;
     }
+    if (ch === "!" && peek(1) === "=") {
+      advance(); advance();
+      tokens.push({ kind: "cmp", value: "!=", line: startLine, col: startCol });
+      continue;
+    }
     if (ch === "=") {
       advance();
       tokens.push({ kind: "eq", value: "=", line: startLine, col: startCol });

@@ -150,12 +150,13 @@ export class ByteReader {
   }
 
   u8(): number {
-    if (this.offset >= this.buf.length) throw new Error("axb: truncated u8");
+    if (this.offset >= this.buf.length) throw new Error("nrb: truncated u8");
     return this.buf[this.offset++]!;
   }
 
   bytes(n: number): Uint8Array {
-    if (this.offset + n > this.buf.length) throw new Error("axb: truncated bytes");
+    if (!Number.isInteger(n) || n < 0) throw new Error("nrb: invalid byte length");
+    if (this.offset + n > this.buf.length) throw new Error("nrb: truncated bytes");
     const slice = this.buf.subarray(this.offset, this.offset + n);
     this.offset += n;
     return slice;
@@ -176,6 +177,11 @@ export class ByteReader {
   f64(): number {
     const b = this.bytes(8);
     return new DataView(b.buffer, b.byteOffset, 8).getFloat64(0, true);
+  }
+
+  i64(): bigint {
+    const b = this.bytes(8);
+    return new DataView(b.buffer, b.byteOffset, 8).getBigInt64(0, true);
   }
 
   str(): string {

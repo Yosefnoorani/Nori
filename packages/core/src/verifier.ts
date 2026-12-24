@@ -6,6 +6,13 @@ import { checkCompat } from "./compat.js";
 import { diag, failResult, okResult, type CheckResult, type Diagnostic } from "./diagnostics.js";
 import { parse } from "./parser.js";
 import { isStdlibOp, SYMBOL_FIRST_ARG } from "./builtins.js";
+import {
+  analyzeIntervals,
+  checkCallPreconditions,
+  checkDivZero,
+  checkReturnPostconditions,
+  validateContracts,
+} from "./contracts.js";
 
 interface Symbols {
   schemas: Map<string, { fields: Map<string, TypeNode> }>;
@@ -37,7 +44,7 @@ function prim(name: "f64" | "i64" | "bool" | "str", line: number): TypeNode {
   return { kind: "prim", name, line };
 }
 
-function collect(mod: ModuleAst): Symbols {
+function collect(mod: ModuleAst, out: Diagnostic[]): Symbols {
   const s: Symbols = {
     schemas: new Map(),
     tables: new Map(),
@@ -47,12 +54,36 @@ function collect(mod: ModuleAst): Symbols {
     frames: new Set(),
     routes: new Map(),
   };
+  const noteDup = (kind: string, name: string, line: number, exists: boolean) => {
+    if (!exists) return;
+    out.push(diag({
+      fn: kind === "fn" ? name : null, instr: null, code: "E213_DUPLICATE_DECL",
+      message: `duplicate ${kind} '${name}'`,
+      fix_hint: `Rename or remove the duplicate ${kind} declaration.`,
+      line,
+    }));
+  };
   for (const d of mod.decls) {
-    if (d.kind === "schema") s.schemas.set(d.name, { fields: new Map(d.fields.map((f) => [f.name, f.type])) });
-    if (d.kind === "table") s.tables.set(d.name, d);
-    if (d.kind === "query") s.queries.set(d.name, d);
-    if (d.kind === "connector") s.connectors.set(d.name, { domain: d.domain, allowSecrets: d.allowSecrets });
-    if (d.kind === "fn") s.fns.set(d.name, d);
+    if (d.kind === "schema") {
+      noteDup("schema", d.name, d.line, s.schemas.has(d.name));
+      s.schemas.set(d.name, { fields: new Map(d.fields.map((f) => [f.name, f.type])) });
+    }
+    if (d.kind === "table") {
+      noteDup("table", d.name, d.line, s.tables.has(d.name));
+      s.tables.set(d.name, d);
+    }
+    if (d.kind === "query") {
+      noteDup("query", d.name, d.line, s.queries.has(d.name));
+      s.queries.set(d.name, d);
+    }
+    if (d.kind === "connector") {
+      noteDup("connector", d.name, d.line, s.connectors.has(d.name));
+      s.connectors.set(d.name, { domain: d.domain, allowSecrets: d.allowSecrets });
+    }
+    if (d.kind === "fn") {
+      noteDup("fn", d.name, d.line, s.fns.has(d.name));
+      s.fns.set(d.name, d);
+    }
     if (d.kind === "frame") s.frames.add(d.name);
     if (d.kind === "route") s.routes.set(d.name, d.handler);
   }
@@ -94,8 +125,10 @@ function capMatches(arg: ValueInfo, paramName: string, param: TypeNode): boolean
   if (param.kind === "domain") return t.kind === "domain" && arg.name === paramName;
   if (param.kind === "tablecap") return t.kind === "tablecap" && t.table === param.table;
   if (param.kind === "llmcap") {
-    return t.kind === "llmcap" && t.maxCost > 0 && t.timeoutMs > 0
-      && t.maxCost <= param.maxCost && t.timeoutMs <= param.timeoutMs;
+    return t.kind === "llmcap"
+      && t.maxCost > 0 && t.timeoutMs > 0
+      && param.maxCost > 0 && param.timeoutMs > 0
+      && t.maxCost >= param.maxCost && t.timeoutMs >= param.timeoutMs;
   }
   return typesEqual(t, param);
 }
@@ -106,7 +139,10 @@ function callerHoldsCap(fn: FnNode, param: { name: string; type: TypeNode }): bo
     if (param.type.kind === "domain") return p.type.kind === "domain" && p.name === param.name;
     if (param.type.kind === "tablecap") return p.type.kind === "tablecap" && p.type.table === param.type.table;
     if (param.type.kind === "llmcap") {
-      return p.type.kind === "llmcap" && p.type.maxCost >= param.type.maxCost && p.type.timeoutMs >= param.type.timeoutMs;
+      return p.type.kind === "llmcap"
+        && p.type.maxCost > 0 && p.type.timeoutMs > 0
+        && param.type.maxCost > 0 && param.type.timeoutMs > 0
+        && p.type.maxCost >= param.type.maxCost && p.type.timeoutMs >= param.type.timeoutMs;
     }
     return false;
   });
@@ -345,6 +381,7 @@ function checkEffect(fn: FnNode, op: string, line: number, instr: number | null,
 }
 
 function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
+  validateContracts(fn, out);
   const env = new Map<string, ValueInfo>();
   for (const p of fn.params) {
     env.set(p.name, { type: p.type, secret: isSecretType(p.type), isCap: p.cap, name: p.name });
@@ -354,7 +391,19 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
   const tables = grantedTables(fn);
   const domains = grantedDomains(fn);
   const ranges = loopRanges(fn);
-  const labels = new Set(fn.body.filter((i) => i.kind === "label").map((i) => (i as { name: string }).name));
+  const labels = new Set<string>();
+  for (const ins of fn.body) {
+    if (ins.kind !== "label") continue;
+    if (labels.has(ins.name)) {
+      out.push(diag({
+        fn: fn.name, instr: null, code: "E212_DUPLICATE_LABEL",
+        message: `duplicate label '${ins.name}'`,
+        fix_hint: `Use a unique label name inside ${fn.name}.`,
+        line: ins.line,
+      }));
+    }
+    labels.add(ins.name);
+  }
 
   const handleOp = (op: string, args: Operand[], schema: string | undefined, dest: number | null, line: number, idx: number) => {
     checkEffect(fn, op, line, dest, out);
@@ -863,6 +912,67 @@ function verifyFn(fn: FnNode, sym: Symbols, out: Diagnostic[]): void {
     }
     void idx;
   });
+
+  if (!fn.body.some((ins) => ins.kind === "ret")) {
+    out.push(diag({
+      fn: fn.name, instr: null, code: "E214_MISSING_RET",
+      message: `function '${fn.name}' has no ret instruction`,
+      fix_hint: `Add 'ret <value>' at the end of ${fn.name}.`,
+      line: fn.line,
+    }));
+  }
+
+  const lookupResolved = (op: Operand): ValueInfo | null => {
+    if (op.kind === "ssa") return ssa.get(op.index) ?? null;
+    if (op.kind === "name") return env.get(op.name) ?? null;
+    if (op.kind === "f64") return { type: prim("f64", op.line), secret: false, isCap: false };
+    if (op.kind === "i64") return { type: prim("i64", op.line), secret: false, isCap: false };
+    if (op.kind === "bool") return { type: prim("bool", op.line), secret: false, isCap: false };
+    if (op.kind === "str") return { type: prim("str", op.line), secret: false, isCap: false };
+    return null;
+  };
+  for (const ins of fn.body) {
+    if (ins.kind !== "assign" || ins.op !== "phi") continue;
+    if (ins.args.length < 2) {
+      out.push(diag({
+        fn: fn.name, instr: ins.dest, code: "E200_TYPE",
+        message: `phi requires at least 2 operands, got ${ins.args.length}`,
+        fix_hint: "Pass the initial value and the loop back-edge value to phi.",
+        line: ins.line,
+      }));
+      continue;
+    }
+    const incoming = ins.args.map((a) => lookupResolved(a)).filter((v): v is ValueInfo => v !== null);
+    if (incoming.length < 2) continue;
+    const expected = incoming[0]!;
+    for (let i = 1; i < incoming.length; i++) {
+      const got = incoming[i]!;
+      if (!typesCompatible(got.type, expected.type) && !typesCompatible(expected.type, got.type)) {
+        out.push(diag({
+          fn: fn.name, instr: ins.dest, code: "E200_TYPE",
+          message: `phi operands have incompatible types ${typeToString(expected.type)} and ${typeToString(got.type)}`,
+          fix_hint: "Make every phi incoming value the same type.",
+          line: ins.line,
+        }));
+      }
+    }
+  }
+
+  const intervals = analyzeIntervals(fn);
+  for (const ins of fn.body) {
+    if (ins.kind === "assign") {
+      checkDivZero(fn, ins, intervals, out);
+      if (ins.op === "call") {
+        const calleeName = ins.args[0]?.kind === "name" ? ins.args[0].name : null;
+        const callee = calleeName ? sym.fns.get(calleeName) : undefined;
+        if (callee) {
+          checkCallPreconditions(fn, callee, ins.args.slice(1), intervals, ins.dest, ins.line, out);
+        }
+      }
+    } else if (ins.kind === "ret") {
+      checkReturnPostconditions(fn, ins.value, intervals, ins.line, out);
+    }
+  }
 }
 
 function verifyQueries(mod: ModuleAst, sym: Symbols, out: Diagnostic[]): void {
@@ -978,7 +1088,7 @@ function verifyQueries(mod: ModuleAst, sym: Symbols, out: Diagnostic[]): void {
 
 export function verifyModule(mod: ModuleAst): CheckResult {
   const out: Diagnostic[] = [];
-  const sym = collect(mod);
+  const sym = collect(mod, out);
   verifyQueries(mod, sym, out);
   for (const d of mod.decls) {
     if (d.kind === "fn") verifyFn(d, sym, out);
