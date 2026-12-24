@@ -1,5 +1,14 @@
 import type { FnNode, Instr, ModuleAst, Operand } from "./ast.js";
 import { ByteWriter, encodeSleb128, encodeUleb128 } from "./leb128.js";
+import type { FunctionBinaryCache } from "./compile-cache.js";
+import { sha256Hex } from "./sha256.js";
+
+const TEXT_ENCODER = new TextEncoder();
+const NUMERIC_OPS = new Set([
+  "add.f64", "sub.f64", "mul.f64", "div.f64",
+  "add.i64", "sub.i64", "mul.i64",
+  "lt.f64", "gt.f64", "eq.i64", "fold.add.f64",
+]);
 
 const WASM_MAGIC = Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00);
 
@@ -43,7 +52,7 @@ function functype(params: number[], results: number[]): Uint8Array {
 }
 
 function nameBytes(name: string): Uint8Array {
-  const enc = new TextEncoder().encode(name);
+  const enc = TEXT_ENCODER.encode(name);
   const w = new ByteWriter();
   w.uleb(enc.length);
   w.bytes(enc);
@@ -51,13 +60,8 @@ function nameBytes(name: string): Uint8Array {
 }
 
 function isWasmFn(fn: FnNode): WasmExport | null {
-  const numericOps = new Set([
-    "add.f64", "sub.f64", "mul.f64", "div.f64",
-    "add.i64", "sub.i64", "mul.i64",
-    "lt.f64", "gt.f64", "eq.i64", "fold.add.f64",
-  ]);
   for (const ins of fn.body) {
-    if (ins.kind === "assign" && !numericOps.has(ins.op)) return null;
+    if (ins.kind === "assign" && !NUMERIC_OPS.has(ins.op)) return null;
     if (ins.kind === "side" || ins.kind === "br") return null;
   }
   const hasFold = fn.body.some((i) => i.kind === "assign" && i.op === "fold.add.f64");
@@ -395,13 +399,40 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
   return out.finish();
 }
 
-export function emitWasm(mod: ModuleAst): WasmModule {
+export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModule {
   const fns = mod.decls.filter((d): d is FnNode => d.kind === "fn");
   const compiled: Array<{ fn: FnNode; exp: WasmExport; code: Uint8Array }> = [];
   for (const fn of fns) {
+    const prev = cache?.functions.get(fn.name);
+    const primed = Boolean(prev && prev.nrbPayload.length > 0);
+    const sourceHash = cache ? (primed ? prev!.hash : sha256Hex(fn.source)) : "";
+    if (prev?.wasmReady && prev.hash === sourceHash) {
+      if (prev.wasmExport && prev.wasmCode) compiled.push({ fn, exp: prev.wasmExport, code: prev.wasmCode });
+      continue;
+    }
     const exp = isWasmFn(fn);
-    if (!exp) continue;
-    compiled.push({ fn, exp, code: compileFn(fn, exp) });
+    const code = exp ? compileFn(fn, exp) : null;
+    if (cache) {
+      const entry = cache.functions.get(fn.name);
+      if (entry) {
+        entry.hash = sourceHash;
+        entry.wasmReady = true;
+        entry.wasmCode = code;
+        entry.wasmExport = exp;
+      } else {
+        cache.functions.set(fn.name, {
+          hash: sourceHash,
+          line: fn.line,
+          nrbPayload: new Uint8Array(),
+          nrbHashBytes: new Uint8Array(),
+          nrbHashHex: "",
+          wasmReady: true,
+          wasmCode: code,
+          wasmExport: exp,
+        });
+      }
+    }
+    if (exp && code) compiled.push({ fn, exp, code });
   }
 
   const types = compiled.map((c) => functype(

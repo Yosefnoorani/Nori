@@ -7,6 +7,8 @@ import {
   parse,
   runSim,
   instantiateWasm,
+  encodeNrb,
+  decodeNrb,
 } from "../packages/core/dist/index.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -53,6 +55,36 @@ const tS0 = performance.now();
 const sim = runSim(ast);
 const simMs = performance.now() - tS0;
 
+function module20(mutated) {
+  const fns = [];
+  for (let i = 0; i < 20; i++) {
+    const add = i === 7 && mutated ? "2.0" : "1.0";
+    fns.push(`@mode(mem=own, fx=pure, conc=simd)
+fn f${i}(x: f64) -> f64 {
+  %0 = add.f64 x ${add}
+  ret %0
+}`);
+  }
+  return `mod bench20\n${fns.join("\n")}\n`;
+}
+
+const cold20 = time(() => compileSource(module20(false)), 30);
+const partialCache = createCache();
+let partialFlip = false;
+compileSource(module20(false), partialCache);
+let lastPartial = null;
+const partial = time(() => {
+  partialFlip = !partialFlip;
+  lastPartial = compileSource(module20(partialFlip), partialCache);
+}, 40);
+const partialColdMedian = cold20.median;
+const partialIncMedian = partial.median;
+const nrbAst = parse(module20(false)).ast;
+const nrbRound = time(() => {
+  const enc = encodeNrb(nrbAst);
+  decodeNrb(enc.bytes);
+}, 40);
+
 const results = {
   measuredAt: new Date().toISOString(),
   compileMedianMs: Number(compile.median.toFixed(3)),
@@ -68,6 +100,13 @@ const results = {
   simRuns: sim.runs,
   simMs: Number(simMs.toFixed(3)),
   simDoubleCharges: sim.doubleCharges,
+  partialColdMedianMs: Number(partialColdMedian.toFixed(3)),
+  partialIncrementalMedianMs: Number(partialIncMedian.toFixed(3)),
+  partialSpeedup: Number((partialColdMedian / Math.max(partialIncMedian, 1e-9)).toFixed(3)),
+  partialReused: lastPartial?.reused.length ?? 0,
+  partialRebuilt: lastPartial?.rebuilt.length ?? 0,
+  nrbRoundTripMedianMs: Number(nrbRound.median.toFixed(3)),
+  nrbRoundTripMinMs: Number(nrbRound.min.toFixed(3)),
   targets: {
     compileUnder20ms: compile.median < 20,
     incrementalUnder2ms: incremental.median < 2,

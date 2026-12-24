@@ -1,5 +1,7 @@
 /** Compact SHA-256 (FIPS 180-4). Sync, isomorphic, zero dependencies. */
 
+const TEXT_ENCODER = new TextEncoder();
+
 const K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -69,11 +71,8 @@ export function sha256Bytes(data: Uint8Array): Uint8Array {
 }
 
 export function sha256Hex(data: Uint8Array | string): string {
-  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
-  const hash = sha256Bytes(bytes);
-  let hex = "";
-  for (const b of hash) hex += b.toString(16).padStart(2, "0");
-  return hex;
+  const bytes = typeof data === "string" ? TEXT_ENCODER.encode(data) : data;
+  return bytesToHex(sha256Bytes(bytes));
 }
 
 export function bytesToHex(bytes: Uint8Array): string {

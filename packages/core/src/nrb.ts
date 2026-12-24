@@ -3,7 +3,8 @@ import type {
   PolicyAttr, QueryNode, QueryPred, SchemaNode, SimNode, TableNode, TopLevel, TypeNode,
 } from "./ast.js";
 import { ByteReader, ByteWriter } from "./leb128.js";
-import { sha256Bytes, sha256Hex } from "./sha256.js";
+import { bytesToHex, sha256Bytes, sha256Hex } from "./sha256.js";
+import type { FunctionBinaryCache } from "./compile-cache.js";
 
 export const NRB_MAGIC = Uint8Array.of(0x00, 0x6e, 0x6f, 0x72, 0x69); // \0nori
 export const NRB_VERSION = 1;
@@ -370,7 +371,7 @@ function readSim(r: ByteReader): SimNode {
   };
 }
 
-function writeDecl(w: ByteWriter, d: TopLevel, hashes: FunctionHash[]): void {
+function writeDecl(w: ByteWriter, d: TopLevel, hashes: FunctionHash[], cache?: FunctionBinaryCache): void {
   w.u8(DECL_TAG[d.kind]);
   switch (d.kind) {
     case "mod": w.str(d.name); w.uleb(d.line); break;
@@ -391,12 +392,37 @@ function writeDecl(w: ByteWriter, d: TopLevel, hashes: FunctionHash[]): void {
     case "connector":
       w.str(d.name); w.str(d.domain); w.u8(d.allowSecrets ? 1 : 0); w.uleb(d.line); break;
     case "fn": {
-      const payload = encodeFunctionPayload(d);
-      const hash = sha256Bytes(payload);
-      hashes.push({ name: d.name, hash: sha256Hex(payload) });
-      w.bytes(hash);
+      const prev = cache?.functions.get(d.name);
+      const sourceHash = cache ? sha256Hex(d.source) : "";
+      let payload: Uint8Array;
+      let hashBytes: Uint8Array;
+      let hashHex: string;
+      if (prev && prev.hash === sourceHash && prev.line === d.line && prev.nrbPayload.length > 0) {
+        payload = prev.nrbPayload;
+        hashBytes = prev.nrbHashBytes;
+        hashHex = prev.nrbHashHex;
+      } else {
+        payload = encodeFunctionPayload(d);
+        hashBytes = sha256Bytes(payload);
+        hashHex = bytesToHex(hashBytes);
+      }
+      hashes.push({ name: d.name, hash: hashHex });
+      w.bytes(hashBytes);
       w.uleb(payload.length);
       w.bytes(payload);
+      if (cache) {
+        const keepWasm = Boolean(prev && prev.hash === sourceHash && prev.wasmReady);
+        cache.functions.set(d.name, {
+          hash: sourceHash,
+          line: d.line,
+          nrbPayload: payload,
+          nrbHashBytes: hashBytes,
+          nrbHashHex: hashHex,
+          wasmReady: keepWasm,
+          wasmCode: keepWasm ? prev!.wasmCode : null,
+          wasmExport: keepWasm ? prev!.wasmExport : null,
+        });
+      }
       break;
     }
     case "sim": writeSim(w, d); break;
@@ -438,7 +464,7 @@ function readDecl(r: ByteReader): TopLevel {
   }
 }
 
-export function encodeNrb(mod: ModuleAst): NrbModule {
+export function encodeNrb(mod: ModuleAst, cache?: FunctionBinaryCache): NrbModule {
   const w = new ByteWriter();
   w.bytes(NRB_MAGIC);
   w.u8(NRB_VERSION);
@@ -447,7 +473,13 @@ export function encodeNrb(mod: ModuleAst): NrbModule {
   w.str(mod.source);
   const hashes: FunctionHash[] = [];
   w.uleb(mod.decls.length);
-  for (const d of mod.decls) writeDecl(w, d, hashes);
+  for (const d of mod.decls) writeDecl(w, d, hashes, cache);
+  if (cache) {
+    const live = new Set(mod.decls.filter((d) => d.kind === "fn").map((d) => d.name));
+    for (const name of [...cache.functions.keys()]) {
+      if (!live.has(name)) cache.functions.delete(name);
+    }
+  }
   return { bytes: w.finish(), hashes };
 }
 

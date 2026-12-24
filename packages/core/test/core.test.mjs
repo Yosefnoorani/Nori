@@ -218,6 +218,75 @@ test("incremental cache reuses unchanged functions", () => {
   assert.ok(third.reused.includes("checksum"));
 });
 
+function bytesEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+test("partial-edit incremental compile matches cold bytes", () => {
+  const src = ex("01-numeric.nori");
+  const cache = createCache();
+  compileSource(src, cache);
+  const edited = src.replace("add.f64 price %0", "add.f64 price price");
+  const incremental = compileSource(edited, cache);
+  const cold = compileSource(edited);
+  assert.equal(bytesEqual(incremental.nrb, cold.nrb), true);
+  assert.equal(bytesEqual(incremental.wasm.bytes, cold.wasm.bytes), true);
+  assert.deepEqual(incremental.hashes, cold.hashes);
+
+  const shifted = `// pad\n${edited}`;
+  const shiftedInc = compileSource(shifted, cache);
+  const shiftedCold = compileSource(shifted);
+  assert.equal(bytesEqual(shiftedInc.nrb, shiftedCold.nrb), true);
+  assert.equal(bytesEqual(shiftedInc.wasm.bytes, shiftedCold.wasm.bytes), true);
+  assert.deepEqual(shiftedInc.hashes, shiftedCold.hashes);
+});
+
+test("incremental cache reports reuse, rebuild, and eviction", () => {
+  const cache = createCache();
+  const src = `mod t
+@mode(mem=own, fx=pure, conc=async)
+fn a(x: f64) -> f64 { ret x }
+@mode(mem=own, fx=pure, conc=async)
+fn b(x: f64) -> f64 { ret x }
+`;
+  const first = compileSource(src, cache);
+  assert.deepEqual(first.rebuilt.sort(), ["a", "b"]);
+  const edited = src.replace("fn b(x: f64) -> f64 { ret x }", "fn b(x: f64) -> f64 {\n  %0 = add.f64 x x\n  ret %0\n}");
+  const second = compileSource(edited, cache);
+  assert.ok(second.reused.includes("a"));
+  assert.ok(second.rebuilt.includes("b"));
+  const removed = `mod t
+@mode(mem=own, fx=pure, conc=async)
+fn a(x: f64) -> f64 { ret x }
+`;
+  compileSource(removed, cache);
+  assert.equal(cache.functions.has("b"), false);
+  assert.equal(cache.functions.has("a"), true);
+});
+
+test("non-function declaration edits still match cold output", () => {
+  const src = `mod t
+schema Answer { text: str }
+table charges {
+  id: str pk
+  tenant: str tenant
+}
+@mode(mem=own, fx=pure, conc=async)
+fn id(x: f64) -> f64 { ret x }
+`;
+  const cache = createCache();
+  compileSource(src, cache);
+  const edited = src.replace("text: str", "text: str\n  code: str");
+  const incremental = compileSource(edited, cache);
+  const cold = compileSource(edited);
+  assert.equal(bytesEqual(incremental.nrb, cold.nrb), true);
+  assert.equal(bytesEqual(incremental.wasm.bytes, cold.wasm.bytes), true);
+  assert.deepEqual(incremental.hashes, cold.hashes);
+  assert.ok(incremental.reused.includes("id"));
+});
+
 test("CRLF, secret return, net cap, and module compat", () => {
   const crlf = checkSource("mod t\r\nfn f(a: f64) -> f64 {\r\n  %0 = add.f64 a a\r\n  ret %0\r\n}\r\n");
   assert.equal(crlf.status, "ok");

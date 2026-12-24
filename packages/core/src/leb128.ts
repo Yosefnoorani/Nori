@@ -1,4 +1,7 @@
-/** Unsigned and signed LEB128 codecs used by the AXB container and the Wasm emitter. */
+/** Unsigned and signed LEB128 codecs used by the NRB container and the Wasm emitter. */
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
 export function encodeUleb128(value: number): Uint8Array {
   if (!Number.isFinite(value) || value < 0) {
@@ -64,22 +67,51 @@ export function decodeSleb128(buf: Uint8Array, offset: number): { value: number;
 }
 
 export class ByteWriter {
-  private chunks: number[] = [];
+  private buf: Uint8Array;
+  private len = 0;
+  private readonly scratch = new ArrayBuffer(8);
+  private readonly view = new DataView(this.scratch);
+
+  constructor(capacity = 256) {
+    this.buf = new Uint8Array(capacity);
+  }
 
   get length(): number {
-    return this.chunks.length;
+    return this.len;
+  }
+
+  private ensure(extra: number): void {
+    const need = this.len + extra;
+    if (need <= this.buf.length) return;
+    let cap = this.buf.length || 256;
+    while (cap < need) cap *= 2;
+    const next = new Uint8Array(cap);
+    next.set(this.buf.subarray(0, this.len));
+    this.buf = next;
   }
 
   u8(v: number): void {
-    this.chunks.push(v & 0xff);
+    this.ensure(1);
+    this.buf[this.len++] = v & 0xff;
   }
 
   bytes(b: Uint8Array): void {
-    for (const x of b) this.chunks.push(x);
+    this.ensure(b.length);
+    this.buf.set(b, this.len);
+    this.len += b.length;
   }
 
   uleb(v: number): void {
-    this.bytes(encodeUleb128(v));
+    if (!Number.isFinite(v) || v < 0) {
+      throw new Error(`uleb128: expected non-negative finite number, got ${v}`);
+    }
+    let n = Math.floor(v);
+    do {
+      let byte = n & 0x7f;
+      n = Math.floor(n / 128);
+      if (n !== 0) byte |= 0x80;
+      this.u8(byte);
+    } while (n !== 0);
   }
 
   sleb(v: number): void {
@@ -87,25 +119,25 @@ export class ByteWriter {
   }
 
   f64(v: number): void {
-    const tmp = new ArrayBuffer(8);
-    new DataView(tmp).setFloat64(0, v, true);
-    this.bytes(new Uint8Array(tmp));
+    this.view.setFloat64(0, v, true);
+    this.ensure(8);
+    for (let i = 0; i < 8; i++) this.buf[this.len++] = this.view.getUint8(i);
   }
 
   i64(v: bigint): void {
-    const tmp = new ArrayBuffer(8);
-    new DataView(tmp).setBigInt64(0, v, true);
-    this.bytes(new Uint8Array(tmp));
+    this.view.setBigInt64(0, v, true);
+    this.ensure(8);
+    for (let i = 0; i < 8; i++) this.buf[this.len++] = this.view.getUint8(i);
   }
 
   str(s: string): void {
-    const enc = new TextEncoder().encode(s);
+    const enc = TEXT_ENCODER.encode(s);
     this.uleb(enc.length);
     this.bytes(enc);
   }
 
   finish(): Uint8Array {
-    return Uint8Array.from(this.chunks);
+    return this.buf.slice(0, this.len);
   }
 }
 
@@ -148,6 +180,6 @@ export class ByteReader {
 
   str(): string {
     const n = this.uleb();
-    return new TextDecoder().decode(this.bytes(n));
+    return TEXT_DECODER.decode(this.bytes(n));
   }
 }

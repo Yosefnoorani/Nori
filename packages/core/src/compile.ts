@@ -3,11 +3,11 @@ import { parse } from "./parser.js";
 import { verifyModule, checkSource } from "./verifier.js";
 import { decodeNrb, encodeNrb, type FunctionHash } from "./nrb.js";
 import { emitWasm, type WasmModule } from "./wasm.js";
-import { sha256Hex } from "./sha256.js";
 import type { CheckResult } from "./diagnostics.js";
+import type { FunctionBinaryCache, FunctionCacheEntry } from "./compile-cache.js";
 
-export interface CompileCache {
-  functions: Map<string, { hash: string; payloadNote: string }>;
+export interface CompileCache extends FunctionBinaryCache {
+  functions: Map<string, FunctionCacheEntry>;
   lastSource?: string;
   lastResult?: CompileResult;
 }
@@ -49,25 +49,28 @@ export function compileSource(source: string, cache?: CompileCache): CompileResu
     };
   }
   const check = verifyModule(parsed.ast);
-  const reused: string[] = [];
-  const rebuilt: string[] = [];
+  const previous = new Map<string, string>();
   if (cache) {
-    for (const d of parsed.ast.decls) {
-      if (d.kind !== "fn") continue;
-      const hash = sha256Hex(d.source);
-      const prev = cache.functions.get(d.name);
-      if (prev && prev.hash === hash) reused.push(d.name);
-      else {
-        rebuilt.push(d.name);
-        cache.functions.set(d.name, { hash, payloadNote: d.name });
-      }
-    }
-  } else {
-    for (const d of parsed.ast.decls) if (d.kind === "fn") rebuilt.push(d.name);
+    for (const [name, entry] of cache.functions) previous.set(name, entry.hash);
   }
 
-  const nrb = encodeNrb(parsed.ast);
-  const wasm = emitWasm(parsed.ast);
+  const nrb = encodeNrb(parsed.ast, cache);
+  const wasm = emitWasm(parsed.ast, cache);
+  const reused: string[] = [];
+  const rebuilt: string[] = [];
+  for (const d of parsed.ast.decls) {
+    if (d.kind !== "fn") continue;
+    const hash = cache?.functions.get(d.name)?.hash;
+    if (cache && hash && previous.get(d.name) === hash) reused.push(d.name);
+    else rebuilt.push(d.name);
+  }
+  if (cache) {
+    const live = new Set(parsed.ast.decls.filter((d) => d.kind === "fn").map((d) => d.name));
+    for (const name of [...cache.functions.keys()]) {
+      if (!live.has(name)) cache.functions.delete(name);
+    }
+  }
+
   const result: CompileResult = {
     ok: check.status === "ok",
     check,
@@ -112,3 +115,4 @@ function nowMs(): number {
 
 export { checkSource, decodeNrb, encodeNrb };
 export type { FnNode };
+export type { FunctionCacheEntry, FunctionBinaryCache } from "./compile-cache.js";
