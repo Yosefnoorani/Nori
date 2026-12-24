@@ -251,6 +251,8 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
   locals.extra.push("i32");
   const resultLocal = locals.next++;
   locals.extra.push(exp.result ?? "f64");
+  const fuelLocal = locals.next++;
+  locals.extra.push("i32");
 
   // locals encoding
   const groups: Array<{ count: number; ty: number }> = [];
@@ -269,11 +271,22 @@ function compileFn(fn: FnNode, exp: WasmExport): Uint8Array {
   const labels = new Map<string, number>();
   fn.body.forEach((ins, i) => { if (ins.kind === "label") labels.set(ins.name, i); });
 
-  // PC dispatch loop for general control flow
+  // PC dispatch loop for general control flow. Fuel stops runaway br_if loops.
   code.i32Const(0);
   code.localSet(pcLocal);
+  code.i32Const(100_000);
+  code.localSet(fuelLocal);
   code.u8(0x02); code.u8(0x40); // block
   code.u8(0x03); code.u8(0x40); // loop
+  code.localGet(fuelLocal);
+  code.u8(0x45); // i32.eqz
+  code.u8(0x04); code.u8(0x40); // if fuel == 0
+  code.u8(0x00); // unreachable
+  code.u8(0x0b);
+  code.localGet(fuelLocal);
+  code.i32Const(1);
+  code.u8(0x6b); // i32.sub
+  code.localSet(fuelLocal);
 
   const emitPcEq = (pc: number) => {
     code.localGet(pcLocal);
@@ -518,7 +531,7 @@ export async function instantiateWasm(bytes: Uint8Array): Promise<WebAssembly.In
 export async function runWasmExport(
   bytes: Uint8Array,
   name: string,
-  args: number[],
+  args: Array<number | bigint>,
   memoryInit?: Float64Array,
 ): Promise<number | bigint> {
   const instance = await instantiateWasm(bytes);
@@ -529,7 +542,7 @@ export async function runWasmExport(
     if (!(mem instanceof WebAssembly.Memory)) throw new Error("wasm memory missing");
     new Float64Array(mem.buffer).set(memoryInit, 0);
   }
-  const result = (exp as (...a: number[]) => number | bigint)(...args);
+  const result = (exp as (...a: Array<number | bigint>) => number | bigint)(...args);
   return result;
 }
 

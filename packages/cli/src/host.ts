@@ -18,6 +18,13 @@ import {
 } from "@nori/core";
 
 const COMPLETED_STEP = -1;
+export const MAX_REQUEST_BODY_BYTES = 1_000_000;
+
+class HttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
 
 export class SqliteJournal implements DurableJournal {
   constructor(private readonly db: DatabaseSync) {
@@ -147,8 +154,28 @@ export interface ServeHandle {
 
 function jsonToRuntime(value: unknown, type: TypeNode): RuntimeValue {
   if (type.kind === "secret") return { t: "secret", v: jsonToRuntime(value, type.inner) };
-  if (type.kind === "prim" && type.name === "f64") return { t: "f64", v: Number(value) };
-  if (type.kind === "prim" && type.name === "i64") return { t: "i64", v: BigInt(typeof value === "bigint" ? value : String(value ?? 0)) };
+  if (type.kind === "prim" && type.name === "i64") {
+    try {
+      const raw = typeof value === "bigint" ? value : BigInt(String(value ?? 0));
+      if (raw < -9223372036854775808n || raw > 9223372036854775807n) {
+        throw new HttpError(400, "i64 argument out of range");
+      }
+      return { t: "i64", v: raw };
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(400, "invalid i64 argument");
+    }
+  }
+  if (type.kind === "prim" && type.name === "f64") {
+    const n = Number(value);
+    if (!Number.isFinite(n) && value !== "NaN" && value !== Infinity && value !== -Infinity) {
+      // Number("abc") is NaN; reject non-numeric strings while allowing IEEE NaN payloads.
+      if (typeof value === "string" && value.trim() !== "" && Number.isNaN(Number(value))) {
+        throw new HttpError(400, "invalid f64 argument");
+      }
+    }
+    return { t: "f64", v: n };
+  }
   if (type.kind === "prim" && type.name === "bool") return { t: "bool", v: Boolean(value) };
   if (type.kind === "prim" && type.name === "str") return { t: "str", v: String(value ?? "") };
   if (type.kind === "slice") {
@@ -186,18 +213,29 @@ function runtimeToJson(v: RuntimeValue | null): unknown {
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolveBody, reject) => {
+    const declared = Number(req.headers["content-length"] ?? 0);
+    if (Number.isFinite(declared) && declared > MAX_REQUEST_BODY_BYTES) {
+      reject(new HttpError(413, "request body too large"));
+      req.resume();
+      return;
+    }
     const chunks: Buffer[] = [];
     let size = 0;
+    let rejected = false;
     req.on("data", (chunk: Buffer) => {
+      if (rejected) return;
       size += chunk.length;
-      if (size > 1_000_000) {
-        reject(new Error("request body too large"));
-        req.destroy();
+      if (size > MAX_REQUEST_BODY_BYTES) {
+        rejected = true;
+        reject(new HttpError(413, "request body too large"));
+        req.resume();
         return;
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolveBody(Buffer.concat(chunks).toString("utf8")));
+    req.on("end", () => {
+      if (!rejected) resolveBody(Buffer.concat(chunks).toString("utf8"));
+    });
     req.on("error", reject);
   });
 }
@@ -256,7 +294,23 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
             return;
           }
         }
+        if (body === null || typeof body !== "object" || Array.isArray(body)) {
+          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: "JSON body must be an object" });
+          return;
+        }
         const valueParams = fn.params.filter((p) => !p.cap);
+        if (body.args !== undefined && !Array.isArray(body.args)) {
+          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: "args must be an array" });
+          return;
+        }
+        if (valueParams.length > 0 && body.args === undefined) {
+          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: `expected ${valueParams.length} argument(s)` });
+          return;
+        }
+        if (body.args && body.args.length !== valueParams.length) {
+          send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: `expected ${valueParams.length} argument(s)` });
+          return;
+        }
         const args = (body.args ?? []).map((arg, i) => jsonToRuntime(arg, valueParams[i]?.type ?? { kind: "prim", name: "str", line: 1 }));
         const tenantHeader = req.headers["x-nori-tenant"];
         const idemHeader = req.headers["x-idempotency-key"];
@@ -285,7 +339,8 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
       }
       send(res, 404, { ok: false, error: "not found" });
     } catch (err) {
-      send(res, 500, { ok: false, value: null, replayed: false, logs: [], error: err instanceof Error ? err.message : String(err) });
+      const status = err instanceof HttpError ? err.status : 500;
+      send(res, status, { ok: false, value: null, replayed: false, logs: [], error: err instanceof Error ? err.message : String(err) });
     }
   });
 

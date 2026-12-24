@@ -94,7 +94,12 @@ export function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[],
     }
     case "slice.f64": return { t: "slice_f64", v: args.map(num) };
     case "slice.len": return { t: "i64", v: BigInt(asList(args[0]!).length) };
-    case "slice.get": return asList(args[0]!)[Number(num(args[1]!))] ?? { t: "null" };
+    case "slice.get": {
+      const xs = asList(args[0]!);
+      const idx = Math.trunc(num(args[1]!));
+      if (!Number.isFinite(idx) || idx < 0 || idx >= xs.length) return { t: "null" };
+      return xs[idx] ?? { t: "null" };
+    }
     case "slice.map": return { t: "slice", v: asList(args[0]!).map((x) => ctx.callFn(rawNames[1]!, [x])) };
     case "slice.filter": return { t: "slice", v: asList(args[0]!).filter((x) => {
       const r = ctx.callFn(rawNames[1]!, [x]);
@@ -162,8 +167,25 @@ export function evalStdlib(op: string, args: RuntimeValue[], rawNames: string[],
       try { return { t: "bool", v: new RegExp(str(args[1]!)).test(str(args[0]!)) }; }
       catch { return { t: "bool", v: false }; }
     }
-    case "str.base64_encode": return { t: "str", v: btoa(str(args[0]!)) };
-    case "str.base64_decode": return { t: "str", v: atob(str(args[0]!)) };
+    case "str.base64_encode": {
+      try {
+        const bytes = new TextEncoder().encode(str(args[0]!));
+        let bin = "";
+        for (const b of bytes) bin += String.fromCharCode(b);
+        return { t: "str", v: btoa(bin) };
+      } catch {
+        return { t: "result_err", v: { t: "str", v: "invalid_base64" } };
+      }
+    }
+    case "str.base64_decode": {
+      try {
+        const bin = atob(str(args[0]!));
+        const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+        return { t: "str", v: new TextDecoder().decode(bytes) };
+      } catch {
+        return { t: "result_err", v: { t: "str", v: "invalid_base64" } };
+      }
+    }
     case "url.parse": {
       try {
         const u = new URL(str(args[0]!));

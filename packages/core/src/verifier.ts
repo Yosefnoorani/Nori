@@ -1108,16 +1108,25 @@ export function verifyModule(mod: ModuleAst): CheckResult {
 }
 
 export function checkSource(source: string): CheckResult {
-  const parsed = parse(source);
-  if (!parsed.ast || parsed.diagnostics.length > 0) {
-    const diagnostics = parsed.diagnostics.length ? parsed.diagnostics : [diag({
+  try {
+    const parsed = parse(source);
+    if (!parsed.ast || parsed.diagnostics.length > 0) {
+      const diagnostics = parsed.diagnostics.length ? parsed.diagnostics : [diag({
+        fn: null, instr: null, code: "E100_PARSE",
+        message: "parse failed",
+        fix_hint: "Fix syntax errors.",
+        line: 1,
+      })];
+      return failResult(attachFixes(source, diagnostics));
+    }
+    const result = verifyModule(parsed.ast);
+    return { ...result, diagnostics: attachFixes(source, result.diagnostics) };
+  } catch (err) {
+    return failResult([diag({
       fn: null, instr: null, code: "E100_PARSE",
-      message: "parse failed",
-      fix_hint: "Fix syntax errors.",
+      message: err instanceof Error ? err.message : String(err),
+      fix_hint: "Fix the syntax so the file matches the Nori grammar.",
       line: 1,
-    })];
-    return failResult(attachFixes(source, diagnostics));
+    })]);
   }
-  const result = verifyModule(parsed.ast);
-  return { ...result, diagnostics: attachFixes(source, result.diagnostics) };
 }

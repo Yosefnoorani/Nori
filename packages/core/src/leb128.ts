@@ -22,13 +22,21 @@ export function decodeUleb128(buf: Uint8Array, offset: number): { value: number;
   let result = 0;
   let shift = 0;
   let i = offset;
+  let bytes = 0;
   while (i < buf.length) {
     const byte = buf[i]!;
     i++;
-    result += (byte & 0x7f) * 2 ** shift;
-    if ((byte & 0x80) === 0) return { value: result, next: i };
+    bytes++;
+    if (bytes > 5) throw new Error("uleb128: overlong");
+    const payload = byte & 0x7f;
+    if (bytes === 5 && payload > 0x0f) throw new Error("uleb128: overflow");
+    result += payload * 2 ** shift;
+    if ((byte & 0x80) === 0) {
+      if (bytes > 1 && payload === 0) throw new Error("uleb128: overlong");
+      if (result > 0xffffffff) throw new Error("uleb128: overflow");
+      return { value: result >>> 0, next: i };
+    }
     shift += 7;
-    if (shift > 63) throw new Error("uleb128: overflow");
   }
   throw new Error("uleb128: truncated");
 }
@@ -53,16 +61,20 @@ export function decodeSleb128(buf: Uint8Array, offset: number): { value: number;
   let shift = 0;
   let i = offset;
   let byte = 0;
+  let bytes = 0;
   while (i < buf.length) {
     byte = buf[i]!;
     i++;
+    bytes++;
+    if (bytes > 5) throw new Error("sleb128: overlong");
     result |= (byte & 0x7f) << shift;
     shift += 7;
     if ((byte & 0x80) === 0) break;
-    if (shift > 63) throw new Error("sleb128: overflow");
   }
   if ((byte & 0x80) !== 0) throw new Error("sleb128: truncated");
   if (shift < 32 && (byte & 0x40) !== 0) result |= -1 << shift;
+  result |= 0;
+  if (result > 0x7fffffff || result < -0x80000000) throw new Error("sleb128: overflow");
   return { value: result, next: i };
 }
 
@@ -186,6 +198,14 @@ export class ByteReader {
 
   str(): string {
     const n = this.uleb();
+    if (n > this.remaining) throw new Error("nrb: truncated bytes");
     return TEXT_DECODER.decode(this.bytes(n));
+  }
+
+  count(label: string): number {
+    const n = this.uleb();
+    if (!Number.isInteger(n) || n < 0) throw new Error(`nrb: invalid ${label} count`);
+    if (n > this.remaining) throw new Error(`nrb: ${label} count exceeds remaining bytes`);
+    return n;
   }
 }

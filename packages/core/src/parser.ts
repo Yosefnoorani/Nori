@@ -61,7 +61,19 @@ class Parser {
     const decls: TopLevel[] = [];
     let name = "main";
     let intent: string | null = null;
+    let guard = 0;
+    const guardLimit = this.tokens.length * 4 + 8;
     while (!this.at("eof")) {
+      if (++guard > guardLimit) {
+        this.diagnostics.push(diag({
+          fn: null, instr: null, code: "E100_PARSE",
+          message: "parser recovery exceeded the token budget",
+          fix_hint: "Fix the syntax so the file matches the Nori grammar.",
+          line: this.peek().line, col: this.peek().col,
+        }));
+        break;
+      }
+      const before = this.i;
       try {
         const d = this.parseDecl();
         if (d.kind === "mod") name = d.name;
@@ -78,13 +90,16 @@ class Parser {
         }));
         this.sync();
       }
+      if (this.i === before && !this.at("eof")) this.i++;
     }
     return { kind: "module", name, intent, decls, source: this.source };
   }
 
   private sync(): void {
+    const start = this.i;
     while (!this.at("eof") && !this.at("rbrace") && !this.atKeywordStart()) this.i++;
     if (this.at("rbrace")) this.i++;
+    else if (this.i === start && !this.at("eof")) this.i++;
   }
 
   private atKeywordStart(): boolean {
@@ -476,7 +491,21 @@ class Parser {
     return { name: nameTok.value, type, cap, line: nameTok.line };
   }
 
+  private typeDepth = 0;
+
   parseType(): TypeNode {
+    if (this.typeDepth >= 64) {
+      throw new ParseError("type nesting exceeds 64 levels", this.peek().line);
+    }
+    this.typeDepth++;
+    try {
+      return this.parseTypeInner();
+    } finally {
+      this.typeDepth--;
+    }
+  }
+
+  private parseTypeInner(): TypeNode {
     const t = this.peek();
     if (this.matchIdent("secret")) {
       this.eat("langle");
@@ -623,7 +652,16 @@ class Parser {
     if (t.kind === "number") {
       this.i++;
       if (t.value.includes(".")) return { kind: "f64", value: Number(t.value), line: t.line };
-      return { kind: "i64", value: BigInt(t.value), line: t.line };
+      let value: bigint;
+      try {
+        value = BigInt(t.value);
+      } catch {
+        throw new ParseError(`invalid integer literal '${t.value}'`, t.line);
+      }
+      if (value < -9223372036854775808n || value > 9223372036854775807n) {
+        throw new ParseError(`i64 literal '${t.value}' is outside the signed 64-bit range`, t.line);
+      }
+      return { kind: "i64", value, line: t.line };
     }
     if (t.kind === "ident" && (t.value === "true" || t.value === "false")) {
       this.i++;

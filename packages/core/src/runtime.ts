@@ -56,6 +56,13 @@ export interface NetRequest {
   body: string;
 }
 
+export const DEFAULT_MAX_STEPS = 100_000;
+export const DEFAULT_MAX_CALL_DEPTH = 256;
+
+const I64_MIN = -9223372036854775808n;
+const I64_MAX = 9223372036854775807n;
+const I64_MASK = (1n << 64n) - 1n;
+
 export interface HostState {
   tables: Record<string, Array<Record<string, RuntimeValue>>>;
   logs: string[];
@@ -65,6 +72,8 @@ export interface HostState {
   journal?: DurableJournal;
   breakers?: Record<string, CircuitBreakerState>;
   netHandler?: (req: NetRequest) => RuntimeValue;
+  maxSteps?: number;
+  maxCallDepth?: number;
 }
 
 export interface RunOptions {
@@ -77,6 +86,8 @@ export interface RunOptions {
   tenant?: string;
   netHandler?: (req: NetRequest) => RuntimeValue;
   failAtStep?: number;
+  maxSteps?: number;
+  maxCallDepth?: number;
 }
 
 export interface RunResult {
@@ -102,6 +113,27 @@ interface DurableRun {
 interface ExecCtx {
   durable: DurableRun | null;
   startedAt: number;
+  budget: { steps: number };
+  maxSteps: number;
+  depth: number;
+  maxCallDepth: number;
+}
+
+function normalizeLimit(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  const n = Math.floor(value);
+  return n >= 1 ? n : fallback;
+}
+
+function wrapI64(v: bigint): bigint {
+  let x = v & I64_MASK;
+  if (x > I64_MAX) x -= 1n << 64n;
+  return x;
+}
+
+function asI64(v: RuntimeValue): bigint {
+  if (v.t === "i64") return wrapI64(v.v);
+  return wrapI64(BigInt(Math.trunc(asNumber(v))));
 }
 
 class RuntimeFault extends Error {
@@ -466,12 +498,14 @@ function interpretFn(
   fn.body.forEach((ins, i) => { if (ins.kind === "label") labels.set(ins.name, i); });
   const queries = new Map(mod.decls.filter((d): d is QueryNode => d.kind === "query").map((q) => [q.name, q]));
   const fns = new Map(mod.decls.filter((d): d is FnNode => d.kind === "fn").map((f) => [f.name, f]));
-  const fnCtx: ExecCtx = { durable: ctx.durable, startedAt: nowMs() };
+  if (ctx.depth > ctx.maxCallDepth) {
+    throw new Error(`call depth limit ${ctx.maxCallDepth} exceeded in ${fn.name}`);
+  }
+  const fnCtx: ExecCtx = { ...ctx, startedAt: nowMs() };
 
   let pc = 0;
-  let steps = 0;
   while (pc < fn.body.length) {
-    if (++steps > 1_000_000) throw new Error("interpreter step limit");
+    if (++ctx.budget.steps > ctx.maxSteps) throw new Error(`step limit ${ctx.maxSteps} exceeded`);
     const ins: Instr = fn.body[pc]!;
     if (ins.kind === "label") { pc++; continue; }
     if (ins.kind === "br_if") {
@@ -510,9 +544,9 @@ function interpretFn(
     } else if (op === "add.i64" || op === "sub.i64" || op === "mul.i64") {
       const a = resolve(iargs[0]!, env, ssa, host);
       const b = resolve(iargs[1]!, env, ssa, host);
-      const av = a.t === "i64" ? a.v : BigInt(asNumber(a));
-      const bv = b.t === "i64" ? b.v : BigInt(asNumber(b));
-      produced = { t: "i64", v: op === "add.i64" ? av + bv : op === "sub.i64" ? av - bv : av * bv };
+      const av = asI64(a);
+      const bv = asI64(b);
+      produced = { t: "i64", v: wrapI64(op === "add.i64" ? av + bv : op === "sub.i64" ? av - bv : av * bv) };
     } else if (op === "lt.f64" || op === "gt.f64") {
       const a = asNumber(resolve(iargs[0]!, env, ssa, host));
       const b = asNumber(resolve(iargs[1]!, env, ssa, host));
@@ -520,12 +554,18 @@ function interpretFn(
     } else if (op === "lt.i64" || op === "gt.i64" || op === "div.i64" || op === "rem.i64") {
       const a = resolve(iargs[0]!, env, ssa, host);
       const b = resolve(iargs[1]!, env, ssa, host);
-      const av = a.t === "i64" ? a.v : BigInt(asNumber(a));
-      const bv = b.t === "i64" ? b.v : BigInt(asNumber(b));
+      const av = asI64(a);
+      const bv = asI64(b);
       if (op === "lt.i64") produced = { t: "bool", v: av < bv };
       else if (op === "gt.i64") produced = { t: "bool", v: av > bv };
-      else if (op === "div.i64") produced = { t: "i64", v: bv === 0n ? 0n : av / bv };
-      else produced = { t: "i64", v: bv === 0n ? 0n : av % bv };
+      else if (op === "div.i64") {
+        if (bv === 0n) throw new Error("i64 division by zero");
+        if (av === I64_MIN && bv === -1n) throw new Error("i64 division overflow");
+        produced = { t: "i64", v: wrapI64(av / bv) };
+      } else {
+        if (bv === 0n) throw new Error("i64 remainder by zero");
+        produced = { t: "i64", v: av === I64_MIN && bv === -1n ? 0n : wrapI64(av % bv) };
+      }
     } else if (op === "phi") {
       const dest = ins.kind === "assign" ? ins.dest : -1;
       if (!phiSeen.has(dest)) {
@@ -537,8 +577,8 @@ function interpretFn(
     } else if (op === "eq.i64") {
       const a = resolve(iargs[0]!, env, ssa, host);
       const b = resolve(iargs[1]!, env, ssa, host);
-      const av = a.t === "i64" ? a.v : BigInt(asNumber(a));
-      const bv = b.t === "i64" ? b.v : BigInt(asNumber(b));
+      const av = asI64(a);
+      const bv = asI64(b);
       produced = { t: "bool", v: av === bv };
     } else if (op === "fold.add.f64") {
       const sl = resolve(iargs[0]!, env, ssa, host);
@@ -549,7 +589,7 @@ function interpretFn(
       const callee = fns.get(name);
       if (!callee) throw new Error(`unknown fn ${name}`);
       const cargs = iargs.slice(1).map((a) => resolve(a, env, ssa, host));
-      produced = interpretFn(callee, mod, cargs, host, ctx);
+      produced = interpretFn(callee, mod, cargs, host, { ...ctx, depth: ctx.depth + 1 });
     } else if (op === "try") {
       const r = resolve(iargs[0]!, env, ssa, host);
       if (r.t === "result_err") throw new Error(r.v.t === "str" ? r.v.v : "error");
@@ -586,7 +626,7 @@ function interpretFn(
         callFn: (name, cargs) => {
           const callee = fns.get(name);
           if (!callee) throw new Error(`unknown fn ${name}`);
-          return interpretFn(callee, mod, cargs, host, ctx);
+          return interpretFn(callee, mod, cargs, host, { ...ctx, depth: ctx.depth + 1 });
         },
         queryBatch: (name, keys) => {
           const q = queries.get(name);
@@ -664,7 +704,11 @@ function mergeHost(opts: RunOptions): HostState {
   target.tenant = opts.tenant ?? target.tenant;
   if (partial?.journal) target.journal = partial.journal;
   if (partial?.breakers) target.breakers = partial.breakers;
+  if (partial?.maxSteps !== undefined) target.maxSteps = partial.maxSteps;
+  if (partial?.maxCallDepth !== undefined) target.maxCallDepth = partial.maxCallDepth;
   if (opts.journal) target.journal = opts.journal;
+  if (opts.maxSteps !== undefined) target.maxSteps = opts.maxSteps;
+  if (opts.maxCallDepth !== undefined) target.maxCallDepth = opts.maxCallDepth;
   const handler = opts.netHandler ?? partial?.netHandler;
   if (handler) target.netHandler = handler;
   return target;
@@ -731,10 +775,12 @@ export async function runModule(
 
   const preferWasm = opts.preferWasm !== false && !journaling;
   if (preferWasm) {
+    let wasmReady = false;
     try {
       const wasm = emitWasm(mod);
       const exp = wasm.exports.find((e) => e.name === fn.name);
       if (exp && wasmMagicOk(wasm.bytes)) {
+        wasmReady = true;
         const t0 = nowMs();
         let result: number | bigint;
         if (exp.kind === "fold") {
@@ -742,27 +788,45 @@ export async function runModule(
           const data = slice && slice.t === "slice_f64" ? slice.v : [1, 2, 3, 4];
           result = await runWasmExport(wasm.bytes, fn.name, [0, data.length], Float64Array.from(data));
         } else {
-          const nums = args.map((a) => (a.t === "i64" ? Number(a.v) : a.t === "bool" ? (a.v ? 1 : 0) : asNumber(a)));
+          const nums = args.map((a) => (a.t === "i64" ? a.v : a.t === "bool" ? (a.v ? 1 : 0) : asNumber(a)));
           result = await runWasmExport(wasm.bytes, fn.name, nums);
         }
         const wasmMs = nowMs() - t0;
         const value: RuntimeValue = typeof result === "bigint"
-          ? { t: "i64", v: result }
+          ? { t: "i64", v: wrapI64(result) }
           : exp.result === "i32"
             ? { t: "bool", v: result !== 0 }
             : exp.result === "i64"
-              ? { t: "i64", v: BigInt(result) }
+              ? { t: "i64", v: wrapI64(BigInt(result)) }
               : { t: "f64", v: Number(result) };
         return { ok: true, value, error: null, logs: host.logs, usedWasm: true, wasmMs, host };
       }
     } catch (err) {
-      // fall through to interpreter if wasm path cannot run this function
-      void err;
+      if (wasmReady) {
+        return {
+          ok: false,
+          value: null,
+          error: err instanceof Error ? err.message : String(err),
+          logs: host.logs,
+          usedWasm: true,
+          wasmMs: null,
+          host,
+        };
+      }
     }
   }
 
   try {
-    const value = interpretFn(fn, mod, args, host, { durable, startedAt: nowMs() });
+    const maxSteps = normalizeLimit(host.maxSteps ?? opts.maxSteps, DEFAULT_MAX_STEPS);
+    const maxCallDepth = normalizeLimit(host.maxCallDepth ?? opts.maxCallDepth, DEFAULT_MAX_CALL_DEPTH);
+    const value = interpretFn(fn, mod, args, host, {
+      durable,
+      startedAt: nowMs(),
+      budget: { steps: 0 },
+      maxSteps,
+      depth: 1,
+      maxCallDepth,
+    });
     if (durable) durable.journal.setCompleted(durable.runKey, value);
     const result: RunResult = {
       ok: true,

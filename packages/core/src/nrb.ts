@@ -39,14 +39,15 @@ function writeType(w: ByteWriter, t: TypeNode): void {
   }
 }
 
-function readType(r: ByteReader): TypeNode {
+function readType(r: ByteReader, depth = 0): TypeNode {
+  if (depth > 64) throw new Error("nrb: type nesting exceeds 64 levels");
   const tag = r.u8();
   const line = r.uleb();
   switch (tag) {
     case 1: return { kind: "prim", name: r.str() as "f64" | "i64" | "bool" | "str", line };
-    case 2: return { kind: "secret", inner: readType(r), line };
-    case 3: return { kind: "result", ok: readType(r), err: readType(r), line };
-    case 4: return { kind: "slice", inner: readType(r), line };
+    case 2: return { kind: "secret", inner: readType(r, depth + 1), line };
+    case 3: return { kind: "result", ok: readType(r, depth + 1), err: readType(r, depth + 1), line };
+    case 4: return { kind: "slice", inner: readType(r, depth + 1), line };
     case 5: return { kind: "named", name: r.str(), line };
     case 6: return { kind: "llmcap", maxCost: r.f64(), timeoutMs: r.uleb(), line };
     case 7: return { kind: "tablecap", table: r.str(), line };
@@ -66,7 +67,7 @@ function writeField(w: ByteWriter, f: FieldNode): void {
 function readField(r: ByteReader): FieldNode {
   const name = r.str();
   const type = readType(r);
-  const n = r.uleb();
+  const n = r.count("field flag");
   const flags: Array<"pk" | "tenant"> = [];
   for (let i = 0; i < n; i++) flags.push(r.str() as "pk" | "tenant");
   return { name, type, flags, line: r.uleb() };
@@ -104,7 +105,14 @@ function readOperand(r: ByteReader): Operand {
     case 1: return { kind: "ssa", index: r.uleb(), line };
     case 2: return { kind: "name", name: r.str(), line };
     case 3: return { kind: "f64", value: r.f64(), line };
-    case 4: return { kind: "i64", value: BigInt(r.str()), line };
+    case 4: {
+      const raw = r.str();
+      try {
+        return { kind: "i64", value: BigInt(raw), line };
+      } catch {
+        throw new Error("nrb: invalid i64 literal");
+      }
+    }
     case 5: return { kind: "bool", value: r.u8() === 1, line };
     case 6: return { kind: "str", value: r.str(), line };
     case 7: return { kind: "ctx_tenant", line };
@@ -154,7 +162,7 @@ function readInstr(r: ByteReader): Instr {
       const dest = r.uleb();
       const op = r.str() as Extract<Instr, { kind: "assign" }>["op"];
       const schema = r.str();
-      const n = r.uleb();
+      const n = r.count("operand");
       const args: Operand[] = [];
       for (let i = 0; i < n; i++) args.push(readOperand(r));
       const ins: Extract<Instr, { kind: "assign" }> = { kind: "assign", dest, op, args, line };
@@ -174,7 +182,7 @@ function readInstr(r: ByteReader): Instr {
     case 5: {
       const op = r.str() as Extract<Instr, { kind: "side" }>["op"];
       const schema = r.str();
-      const n = r.uleb();
+      const n = r.count("operand");
       const args: Operand[] = [];
       for (let i = 0; i < n; i++) args.push(readOperand(r));
       const ins: Extract<Instr, { kind: "side" }> = { kind: "side", op, args, line };
@@ -232,14 +240,14 @@ export function decodeFunctionPayload(bytes: Uint8Array): FnNode {
   const mode = readMode(r);
   const policy = r.u8() === 1 ? readPolicy(r) : null;
   const durable = r.u8() === 1;
-  const pn = r.uleb();
+  const pn = r.count("param");
   const params: ParamNode[] = [];
   for (let i = 0; i < pn; i++) params.push(readParam(r));
   const ret = readType(r);
-  const cn = r.uleb();
+  const cn = r.count("contract");
   const contracts: Contract[] = [];
   for (let i = 0; i < cn; i++) contracts.push(readContract(r));
-  const bn = r.uleb();
+  const bn = r.count("instr");
   const body: Instr[] = [];
   for (let i = 0; i < bn; i++) body.push(readInstr(r));
   const fn: FnNode = {
@@ -268,7 +276,7 @@ function writeSchema(w: ByteWriter, s: SchemaNode): void {
 }
 function readSchema(r: ByteReader): SchemaNode {
   const name = r.str();
-  const n = r.uleb();
+  const n = r.count("schema field");
   const fields: FieldNode[] = [];
   for (let i = 0; i < n; i++) fields.push(readField(r));
   return { kind: "schema", name, fields, line: r.uleb() };
@@ -281,7 +289,7 @@ function writeTable(w: ByteWriter, t: TableNode): void {
 }
 function readTable(r: ByteReader): TableNode {
   const name = r.str();
-  const n = r.uleb();
+  const n = r.count("table column");
   const columns: FieldNode[] = [];
   for (let i = 0; i < n; i++) columns.push(readField(r));
   return { kind: "table", name, columns, line: r.uleb() };
@@ -325,24 +333,24 @@ function writeQuery(w: ByteWriter, q: QueryNode): void {
 }
 function readQuery(r: ByteReader): QueryNode {
   const name = r.str();
-  const pn = r.uleb();
+  const pn = r.count("query param");
   const params: ParamNode[] = [];
   for (let i = 0; i < pn; i++) params.push(readParam(r));
   const table = r.str();
   const op = r.str() as "select" | "insert" | "upsert";
-  const cn = r.uleb();
+  const cn = r.count("query column");
   const columns: string[] = [];
   for (let i = 0; i < cn; i++) columns.push(r.str());
-  const pr = r.uleb();
+  const pr = r.count("query pred");
   const preds: QueryPred[] = [];
   for (let i = 0; i < pr; i++) preds.push(readPred(r));
-  const jn = r.uleb();
+  const jn = r.count("query join");
   const joins = [];
   for (let i = 0; i < jn; i++) joins.push({ table: r.str(), left: r.str(), right: r.str(), line: r.uleb() });
-  const gn = r.uleb();
+  const gn = r.count("query group");
   const groupBy: string[] = [];
   for (let i = 0; i < gn; i++) groupBy.push(r.str());
-  const on = r.uleb();
+  const on = r.count("query order");
   const orderBy = [];
   for (let i = 0; i < on; i++) orderBy.push({ column: r.str(), dir: r.str() as "asc" | "desc", line: r.uleb() });
   const limit = r.u8() === 1 ? r.uleb() : null;
@@ -445,6 +453,7 @@ function readDecl(r: ByteReader): TopLevel {
     case 8: {
       const stored = r.bytes(32);
       const len = r.uleb();
+      if (len > r.remaining) throw new Error("nrb: truncated bytes");
       const payload = r.bytes(len);
       const actual = sha256Bytes(payload);
       for (let i = 0; i < 32; i++) {
@@ -456,7 +465,7 @@ function readDecl(r: ByteReader): TopLevel {
     case 10: return { kind: "compat", from: r.str(), to: r.str(), line: r.uleb() };
     case 11: {
       const name = r.str();
-      const n = r.uleb();
+      const n = r.count("frame column");
       const columns: FieldNode[] = [];
       for (let i = 0; i < n; i++) columns.push(readField(r));
       return { kind: "frame", name, columns, line: r.uleb() };
@@ -486,21 +495,27 @@ export function encodeNrb(mod: ModuleAst, cache?: FunctionBinaryCache): NrbModul
 }
 
 export function decodeNrb(bytes: Uint8Array): ModuleAst {
-  const r = new ByteReader(bytes);
-  const magic = r.bytes(5);
-  for (let i = 0; i < 5; i++) {
-    if (magic[i] !== NRB_MAGIC[i]) throw new Error("nrb: bad magic (expected \\0nori)");
+  try {
+    if (!(bytes instanceof Uint8Array)) throw new Error("nrb: expected byte buffer");
+    const r = new ByteReader(bytes);
+    const magic = r.bytes(5);
+    for (let i = 0; i < 5; i++) {
+      if (magic[i] !== NRB_MAGIC[i]) throw new Error("nrb: bad magic (expected \\0nori)");
+    }
+    const version = r.u8();
+    if (version !== NRB_VERSION) throw new Error(`nrb: unsupported version ${version}`);
+    const name = r.str();
+    const intentRaw = r.str();
+    const source = r.str();
+    const n = r.count("decl");
+    const decls: TopLevel[] = [];
+    for (let i = 0; i < n; i++) decls.push(readDecl(r));
+    if (r.remaining !== 0) throw new Error("nrb: unexpected trailing bytes");
+    return { kind: "module", name, intent: intentRaw === "" ? null : intentRaw, decls, source };
+  } catch (err) {
+    if (err instanceof Error && /^(nrb|uleb128|sleb128):/.test(err.message)) throw err;
+    throw new Error(`nrb: ${err instanceof Error ? err.message : String(err)}`);
   }
-  const version = r.u8();
-  if (version !== NRB_VERSION) throw new Error(`nrb: unsupported version ${version}`);
-  const name = r.str();
-  const intentRaw = r.str();
-  const source = r.str();
-  const n = r.uleb();
-  const decls: TopLevel[] = [];
-  for (let i = 0; i < n; i++) decls.push(readDecl(r));
-  if (r.remaining !== 0) throw new Error("nrb: unexpected trailing bytes");
-  return { kind: "module", name, intent: intentRaw === "" ? null : intentRaw, decls, source };
 }
 
 export function hexDump(bytes: Uint8Array, width = 16): string {

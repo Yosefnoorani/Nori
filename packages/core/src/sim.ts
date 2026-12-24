@@ -36,6 +36,13 @@ interface Journal {
   completed: boolean;
 }
 
+function clampRate(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  if (value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
+}
+
 function simulateOnce(
   durable: boolean,
   faults: SimNode["faults"],
@@ -108,7 +115,14 @@ export function runSim(mod: ModuleAst, simName?: string): SimReport {
   }
   const target = mod.decls.find((d): d is FnNode => d.kind === "fn" && d.name === sim.target);
   const durable = sim.durable && (target?.durable ?? sim.durable);
-  const rng = mulberry32(sim.seed);
+  const runs = Number.isFinite(sim.runs) ? Math.max(0, Math.floor(sim.runs)) : 0;
+  const seed = Number.isFinite(sim.seed) ? sim.seed >>> 0 : 0;
+  const faults = {
+    timeout: clampRate(sim.faults.timeout),
+    crash: clampRate(sim.faults.crash),
+    deadlock: clampRate(sim.faults.deadlock),
+  };
+  const rng = mulberry32(seed);
   const t0 = nowMs();
   let charges = 0;
   let doubleCharges = 0;
@@ -118,12 +132,12 @@ export function runSim(mod: ModuleAst, simName?: string): SimReport {
   let deadlocks = 0;
 
   // Each logical payment is retried until completed or attempts exhausted.
-  for (let i = 0; i < sim.runs; i++) {
+  for (let i = 0; i < runs; i++) {
     const journal: Journal = { started: false, charged: false, completed: false };
     let chargedThisPayment = 0;
     const maxAttempts = 4;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const step = simulateOnce(durable, sim.faults, rng, journal);
+      const step = simulateOnce(durable, faults, rng, journal);
       if (step.timeout) timeouts++;
       if (step.crash) crashes++;
       if (step.deadlock) deadlocks++;
@@ -142,15 +156,15 @@ export function runSim(mod: ModuleAst, simName?: string): SimReport {
   const elapsedMs = nowMs() - t0;
   const ok = durable ? doubleCharges === 0 : true;
   const summary = durable
-    ? `durable ${sim.target}: ${sim.runs} runs, ${charges} charges, ${doubleCharges} double-charges, ${recovered} recoveries in ${elapsedMs.toFixed(2)}ms`
-    : `non-durable ${sim.target}: ${sim.runs} runs, ${charges} charges, ${doubleCharges} double-charges in ${elapsedMs.toFixed(2)}ms`;
+    ? `durable ${sim.target}: ${runs} runs, ${charges} charges, ${doubleCharges} double-charges, ${recovered} recoveries in ${elapsedMs.toFixed(2)}ms`
+    : `non-durable ${sim.target}: ${runs} runs, ${charges} charges, ${doubleCharges} double-charges in ${elapsedMs.toFixed(2)}ms`;
   return {
     name: sim.name,
     target: sim.target,
-    runs: sim.runs,
-    seed: sim.seed,
+    runs,
+    seed,
     durable,
-    faults: sim.faults,
+    faults,
     charges,
     doubleCharges,
     recovered,

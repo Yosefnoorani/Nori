@@ -31,6 +31,37 @@ export function createCache(): CompileCache {
 
 export function compileSource(source: string, cache?: CompileCache): CompileResult {
   const t0 = nowMs();
+  try {
+    return compileSourceInner(source, cache, t0);
+  } catch (err) {
+    return {
+      ok: false,
+      check: {
+        status: "error",
+        diagnostics: [{
+          status: "error",
+          severity: "error",
+          fn: null,
+          instr: null,
+          code: "E100_PARSE",
+          message: err instanceof Error ? err.message : String(err),
+          fix_hint: "Fix the syntax so the file matches the Nori grammar.",
+          line: 1,
+          col: 1,
+        }],
+      },
+      ast: null,
+      nrb: null,
+      hashes: [],
+      wasm: null,
+      reused: [],
+      rebuilt: [],
+      elapsedMs: nowMs() - t0,
+    };
+  }
+}
+
+function compileSourceInner(source: string, cache: CompileCache | undefined, t0: number): CompileResult {
   if (cache?.lastSource === source && cache.lastResult) {
     const reused = [...cache.functions.keys()];
     return { ...cache.lastResult, reused, rebuilt: [], elapsedMs: nowMs() - t0 };

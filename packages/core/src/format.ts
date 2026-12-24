@@ -248,6 +248,14 @@ function indentFor(line: string, depth: number): number {
 }
 
 export function formatSource(source: string): string {
+  try {
+    return formatSourceInner(source);
+  } catch {
+    return source.endsWith("\n") || source.length === 0 ? source : `${source}\n`;
+  }
+}
+
+function formatSourceInner(source: string): string {
   const rawLines = source.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
   if (rawLines.length && rawLines[rawLines.length - 1] === "") rawLines.pop();
 

@@ -26,27 +26,46 @@ export function applyFixes(
   diagnostics?: Diagnostic[],
   options?: { index?: number },
 ): ApplyFixesResult {
-  const current = diagnostics ?? checkSource(source).diagnostics;
-  const selected = options?.index !== undefined
-    ? current.filter((_, i) => i === options.index)
-    : current;
-  const patches: Array<{ diag: Diagnostic; fix: FixPatch }> = [];
-  for (const d of selected) {
-    if (d.status === "ok") continue;
-    const fix = synthesizeFix(source, d);
-    if (!fix) continue;
-    if (patches.some((p) => overlaps(p.fix, fix))) continue;
-    patches.push({ diag: d, fix });
+  try {
+    const current = diagnostics ?? checkSource(source).diagnostics;
+    const selected = options?.index !== undefined
+      ? current.filter((_, i) => i === options.index)
+      : current;
+    const patches: Array<{ diag: Diagnostic; fix: FixPatch }> = [];
+    for (const d of selected) {
+      if (d.status === "ok") continue;
+      const fix = synthesizeFix(source, d);
+      if (!fix) continue;
+      if (patches.some((p) => overlaps(p.fix, fix))) continue;
+      patches.push({ diag: d, fix });
+    }
+    patches.sort((a, b) => b.fix.startLine - a.fix.startLine || b.fix.endLine - a.fix.endLine);
+    let next = source;
+    for (const p of patches) next = applyPatch(next, p.fix);
+    const rechecked = checkSource(next);
+    return {
+      source: next,
+      applied: patches.length,
+      diagnostics: attachFixes(next, rechecked.diagnostics),
+    };
+  } catch (err) {
+    const checked = checkSource(source);
+    return {
+      source,
+      applied: 0,
+      diagnostics: checked.diagnostics.length ? checked.diagnostics : [{
+        status: "error",
+        severity: "error",
+        fn: null,
+        instr: null,
+        code: "E100_PARSE",
+        message: err instanceof Error ? err.message : String(err),
+        fix_hint: "Fix the syntax so the file matches the Nori grammar.",
+        line: 1,
+        col: 1,
+      }],
+    };
   }
-  patches.sort((a, b) => b.fix.startLine - a.fix.startLine || b.fix.endLine - a.fix.endLine);
-  let next = source;
-  for (const p of patches) next = applyPatch(next, p.fix);
-  const rechecked = checkSource(next);
-  return {
-    source: next,
-    applied: patches.length,
-    diagnostics: attachFixes(next, rechecked.diagnostics),
-  };
 }
 
 export { attachFixes, isFixable, synthesizeFix } from "./fixmeta.js";
