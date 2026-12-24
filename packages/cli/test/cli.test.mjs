@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { parse, runModule } from "@nori/core";
 import { SqliteRuntimeHost, startServer } from "../dist/host.js";
@@ -28,6 +28,60 @@ test("nori check --json reports secret leak", () => {
   const body = JSON.parse(r.stdout);
   assert.equal(body.status, "error");
   assert.ok(body.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"));
+});
+
+test("nori check prints rich diagnostics and SARIF", () => {
+  const pretty = run(["check", ex("05-break-secret.nori")]);
+  assert.equal(pretty.status, 1);
+  assert.match(pretty.stdout, /05-break-secret\.nori:\d+:\d+: error\[E420_SECRET_LEAK\]/);
+  assert.match(pretty.stdout, /\^/);
+  assert.match(pretty.stdout, /hint:/);
+
+  const sarif = run(["check", "--format", "sarif", ex("05-break-secret.nori")]);
+  assert.equal(sarif.status, 1);
+  const body = JSON.parse(sarif.stdout);
+  assert.equal(body.version, "2.1.0");
+  assert.ok(body.runs[0].results.some((r) => r.ruleId === "E420_SECRET_LEAK"));
+});
+
+test("nori fix applies tenant and capability patches", () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "nori-fix-"));
+  const file = resolve(dir, "broken.nori");
+  writeFileSync(file, readFileSync(ex("06-break-tenant.nori"), "utf8"));
+  const printed = run(["fix", file, "--json"]);
+  const body = JSON.parse(printed.stdout);
+  assert.ok(body.applied >= 1);
+  assert.match(body.source, /ctx\.tenant/);
+  const written = run(["fix", file, "--write", "--json"]);
+  const writtenBody = JSON.parse(written.stdout);
+  assert.match(readFileSync(file, "utf8"), /ctx\.tenant/);
+  assert.ok(writtenBody.after <= writtenBody.before);
+});
+
+test("nori fmt checks and writes canonical source", () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "nori-fmt-"));
+  const file = resolve(dir, "messy.nori");
+  writeFileSync(file, "mod t\nfn f(x:f64)->f64{ret x}\n");
+  const check = run(["fmt", "--check", file]);
+  assert.equal(check.status, 1);
+  const write = run(["fmt", "--write", file]);
+  assert.equal(write.status, 0, write.stderr + write.stdout);
+  const formatted = readFileSync(file, "utf8");
+  assert.match(formatted, /fn f\(x: f64\) -> f64/);
+  const again = run(["fmt", "--check", file]);
+  assert.equal(again.status, 0, again.stderr + again.stdout);
+  const numeric = run(["fmt", "--check", ex("01-numeric.nori")]);
+  assert.equal(numeric.status, 0, numeric.stderr + numeric.stdout);
+});
+
+test("nori --help documents check, fix, and fmt", () => {
+  const r = run(["--help"]);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /check <file/);
+  assert.match(r.stderr, /--format sarif/);
+  assert.match(r.stderr, /fix <file/);
+  assert.match(r.stderr, /fmt <file/);
+  assert.match(r.stderr, /--write/);
 });
 
 test("nori build writes .nrb and .wasm", () => {

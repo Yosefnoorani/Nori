@@ -3,9 +3,11 @@ import {
   applyFixes,
   checkSource,
   compileSource,
+  formatSource,
   formatValue,
   hexDump,
   humanView,
+  isFixable,
   parse,
   runModule,
   runSim,
@@ -47,8 +49,13 @@ export function App() {
     if (firstFn) setFnName(firstFn[1]!);
   }
 
-  function applyFix(d: Diagnostic) {
-    setSource(applyFixes(source, [d]));
+  function applyFix(d: Diagnostic, index: number) {
+    const fixed = applyFixes(source, check.diagnostics, { index });
+    setSource(fixed.source);
+  }
+
+  function formatEditor() {
+    setSource(formatSource(source));
   }
 
   function defaultArgs(): RuntimeValue[] | undefined {
@@ -112,9 +119,14 @@ export function App() {
 
       <main className="grid lg:grid-cols-2 gap-4 px-5 pb-8">
         <section className={`rounded-2xl border ${panel} overflow-hidden`}>
-          <div className="px-4 py-2 text-sm flex justify-between">
+          <div className="px-4 py-2 text-sm flex justify-between items-center gap-2">
             <span>Editor · .nori</span>
-            <span className={check.status === "ok" ? "text-emerald-400" : "text-rose-400"}>{check.status}</span>
+            <div className="flex items-center gap-2">
+              <button className={`px-3 py-1 rounded-full text-xs border ${panel}`} onClick={formatEditor}>
+                Format
+              </button>
+              <span className={check.status === "ok" ? "text-emerald-400" : "text-rose-400"}>{check.status}</span>
+            </div>
           </div>
           <textarea
             value={source}
@@ -154,8 +166,8 @@ export function App() {
                     </div>
                     <p className="mt-1">{d.message}</p>
                     {d.fix_hint && <p className={`mt-1 ${muted}`}>{d.fix_hint}</p>}
-                    {d.status === "error" && (
-                      <button className={`mt-2 px-3 py-1 rounded-full text-xs ${accent}`} onClick={() => applyFix(d)}>
+                    {d.status === "error" && isFixable(d) && (
+                      <button className={`mt-2 px-3 py-1 rounded-full text-xs ${accent}`} onClick={() => applyFix(d, i)}>
                         Fix
                       </button>
                     )}

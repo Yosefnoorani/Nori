@@ -3,10 +3,13 @@ import { createInterface } from "node:readline";
 import {
   NORI_SPEC_SUMMARY,
   NORI_VERSION,
+  applyFixes,
   checkSource,
   compileSource,
+  formatSource,
   formatValue,
   humanView,
+  inspectSource,
   parse,
   runModule,
   runSim,
@@ -31,6 +34,60 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: { source: { type: "string" } },
+      required: ["source"],
+    },
+  },
+  {
+    name: "nori_fix",
+    description: "Apply safe machine-applicable fixes to Nori source.",
+    inputSchema: {
+      type: "object",
+      properties: { source: { type: "string" }, index: { type: "number" } },
+      required: ["source"],
+    },
+  },
+  {
+    name: "nori_fmt",
+    description: "Canonically format Nori source.",
+    inputSchema: {
+      type: "object",
+      properties: { source: { type: "string" } },
+      required: ["source"],
+    },
+  },
+  {
+    name: "nori_inspect",
+    description: "Compile Nori source and return structured module introspection.",
+    inputSchema: {
+      type: "object",
+      properties: { source: { type: "string" } },
+      required: ["source"],
+    },
+  },
+  {
+    name: "nori_compile",
+    description: "Verify, encode .nrb, and emit Wasm for Nori source.",
+    inputSchema: {
+      type: "object",
+      properties: { source: { type: "string" } },
+      required: ["source"],
+    },
+  },
+  {
+    name: "nori_run",
+    description: "Verify, compile, and execute the entry function.",
+    inputSchema: {
+      type: "object",
+      properties: { source: { type: "string" }, fn: { type: "string" } },
+      required: ["source"],
+    },
+  },
+  {
+    name: "nori_sim",
+    description: "Run the deterministic fault simulator declared in the module.",
+    inputSchema: {
+      type: "object",
+      properties: { source: { type: "string" }, sim: { type: "string" } },
       required: ["source"],
     },
   },
@@ -75,6 +132,34 @@ function fail(id: JsonRpc["id"], message: string): void {
   send({ jsonrpc: "2.0", id: id ?? null, error: { code: -32000, message } });
 }
 
+function requireSource(args: Record<string, unknown>): string | { ok: false; error: string } {
+  if (typeof args.source !== "string" || args.source.length === 0) {
+    return { ok: false, error: "source is required" };
+  }
+  return args.source;
+}
+
+async function runSource(source: string, fn?: string): Promise<unknown> {
+  const compiled = compileSource(source);
+  if (!compiled.ast) return { check: compiled.check, run: null };
+  const run = await runModule(compiled.ast, fn ? { fn } : {});
+  return {
+    check: compiled.check,
+    hashes: compiled.hashes,
+    nrbBytes: compiled.nrb?.length ?? 0,
+    wasmBytes: compiled.wasm?.bytes.length ?? 0,
+    wasmExports: compiled.wasm?.exports.map((e) => e.name) ?? [],
+    run: {
+      ok: run.ok,
+      value: formatValue(run.value),
+      error: run.error,
+      usedWasm: run.usedWasm,
+      wasmMs: run.wasmMs,
+      logs: run.logs,
+    },
+  };
+}
+
 async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (name === "nori_spec") {
     return {
@@ -85,41 +170,57 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
       tools: TOOLS.map((t) => t.name),
     };
   }
-  const source = typeof args.source === "string" ? args.source : "";
-  if (!source && name !== "nori_spec") throw new Error("source is required");
+
+  const sourceOrErr = requireSource(args);
+  if (typeof sourceOrErr !== "string") return sourceOrErr;
+  const source = sourceOrErr;
 
   if (name === "nori_check") return checkSource(source);
 
-  if (name === "nori_build_and_run") {
-    const compiled = compileSource(source);
-    if (!compiled.ast) return { check: compiled.check, run: null };
-    const fn = typeof args.fn === "string" ? args.fn : undefined;
-    const run = await runModule(compiled.ast, fn ? { fn } : {});
+  if (name === "nori_fix") {
+    const options = typeof args.index === "number" ? { index: args.index } : undefined;
+    const fixed = applyFixes(source, undefined, options);
     return {
+      ok: fixed.diagnostics.every((d) => d.status !== "error"),
+      applied: fixed.applied,
+      source: fixed.source,
+      diagnostics: fixed.diagnostics,
+    };
+  }
+
+  if (name === "nori_fmt") {
+    const formatted = formatSource(source);
+    return { formatted, changed: formatted !== source };
+  }
+
+  if (name === "nori_inspect") return inspectSource(source);
+
+  if (name === "nori_compile") {
+    const compiled = compileSource(source);
+    return {
+      ok: compiled.ok,
       check: compiled.check,
       hashes: compiled.hashes,
       nrbBytes: compiled.nrb?.length ?? 0,
       wasmBytes: compiled.wasm?.bytes.length ?? 0,
-      run: {
-        ok: run.ok,
-        value: formatValue(run.value),
-        error: run.error,
-        usedWasm: run.usedWasm,
-        wasmMs: run.wasmMs,
-        logs: run.logs,
-      },
+      wasmExports: compiled.wasm?.exports.map((e) => e.name) ?? [],
     };
   }
 
-  if (name === "nori_simulate") {
+  if (name === "nori_run" || name === "nori_build_and_run") {
+    const fn = typeof args.fn === "string" ? args.fn : undefined;
+    return runSource(source, fn);
+  }
+
+  if (name === "nori_sim" || name === "nori_simulate") {
     const parsed = parse(source);
-    if (!parsed.ast) return { diagnostics: parsed.diagnostics };
+    if (!parsed.ast) return { ok: false, diagnostics: parsed.diagnostics };
     return runSim(parsed.ast, typeof args.sim === "string" ? args.sim : undefined);
   }
 
   if (name === "nori_human_view") {
     const parsed = parse(source);
-    if (!parsed.ast) return { diagnostics: parsed.diagnostics };
+    if (!parsed.ast) return { ok: false, diagnostics: parsed.diagnostics };
     return humanView(parsed.ast);
   }
 

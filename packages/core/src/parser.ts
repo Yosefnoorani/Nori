@@ -69,11 +69,12 @@ class Parser {
         decls.push(d);
       } catch (err) {
         const line = err instanceof ParseError || err instanceof LexError ? err.line : this.peek().line;
+        const col = err instanceof LexError ? err.col : this.peek().col;
         const message = err instanceof Error ? err.message : String(err);
         this.diagnostics.push(diag({
           fn: null, instr: null, code: "E100_PARSE", message,
           fix_hint: "Fix the syntax at this line so it matches the Nori grammar.",
-          line,
+          line, col,
         }));
         this.sync();
       }
@@ -702,13 +703,14 @@ export function parse(source: string): ParseResult {
     return { ast, diagnostics: p.diagnostics };
   } catch (err) {
     const line = err instanceof LexError || err instanceof ParseError ? err.line : 1;
+    const col = err instanceof LexError ? err.col : 1;
     const message = err instanceof Error ? err.message : String(err);
     return {
       ast: null,
       diagnostics: [diag({
         fn: null, instr: null, code: "E100_PARSE", message,
         fix_hint: "Fix the syntax so the file matches the Nori grammar.",
-        line,
+        line, col,
       })],
     };
   }

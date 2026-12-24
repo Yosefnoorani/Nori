@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - name: nori check examples
+        run: |
+          set -euo pipefail
+          cli="node packages/cli/dist/main.js"
+          for f in examples/01-numeric.nori examples/02-billing.nori examples/03-tenant.nori examples/04-ai-budget.nori examples/rosetta/*.nori; do
+            $cli check "$f"
+          done
+          if $cli check examples/05-break-secret.nori; then
+            echo "expected examples/05-break-secret.nori to fail check"
+            exit 1
+          fi
+          if $cli check examples/06-break-tenant.nori; then
+            echo "expected examples/06-break-tenant.nori to fail check"
+            exit 1
+          fi
+      - run: npm run bench

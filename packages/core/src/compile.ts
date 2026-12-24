@@ -1,6 +1,7 @@
 import type { FnNode, ModuleAst } from "./ast.js";
 import { parse } from "./parser.js";
 import { verifyModule, checkSource } from "./verifier.js";
+import { attachFixes } from "./fixmeta.js";
 import { decodeNrb, encodeNrb, type FunctionHash } from "./nrb.js";
 import { emitWasm, type WasmModule } from "./wasm.js";
 import type { CheckResult } from "./diagnostics.js";
@@ -48,7 +49,8 @@ export function compileSource(source: string, cache?: CompileCache): CompileResu
       elapsedMs: nowMs() - t0,
     };
   }
-  const check = verifyModule(parsed.ast);
+  const verified = verifyModule(parsed.ast);
+  const check = { ...verified, diagnostics: attachFixes(source, verified.diagnostics) };
   const previous = new Map<string, string>();
   if (cache) {
     for (const [name, entry] of cache.functions) previous.set(name, entry.hash);

@@ -25,6 +25,9 @@ import {
   checkCompatModules,
   verifyModule,
   astCanonical,
+  formatSource,
+  formatDiagnosticPretty,
+  toSarif,
 } from "../dist/index.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -320,7 +323,8 @@ test("applyFixes can add tenant predicate", () => {
   const src = ex("06-break-tenant.nori");
   const result = checkSource(src);
   const fixed = applyFixes(src, result.diagnostics);
-  assert.match(fixed, /ctx.tenant/);
+  assert.match(fixed.source, /ctx.tenant/);
+  assert.ok(fixed.applied >= 1);
 });
 
 test("phi loops compute gcd and factorial", async () => {
@@ -1312,5 +1316,59 @@ fn f() -> i64 {
   }
   assert.equal(foundHash, true);
   assert.throws(() => decodeNrb(tampered), /hash mismatch/);
+});
+
+test("applyFixes, formatSource, pretty diagnostics, and SARIF share one DX engine", () => {
+  const secret = ex("05-break-secret.nori");
+  const secretCheck = checkSource(secret);
+  const leak = secretCheck.diagnostics.find((d) => d.code === "E420_SECRET_LEAK");
+  assert.ok(leak);
+  assert.equal(leak.severity, "error");
+  assert.equal(typeof leak.col, "number");
+  assert.ok(leak.span);
+  assert.ok(leak.fix);
+  const pretty = formatDiagnosticPretty(secret, leak, "examples/05-break-secret.nori");
+  assert.match(pretty, /examples\/05-break-secret\.nori:\d+:\d+: error\[E420_SECRET_LEAK\]/);
+  assert.match(pretty, /\^/);
+  assert.match(pretty, /hint:/);
+
+  const fixedSecret = applyFixes(secret, secretCheck.diagnostics);
+  assert.ok(fixedSecret.applied >= 1);
+  assert.equal(fixedSecret.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"), false);
+
+  const tenant = ex("06-break-tenant.nori");
+  const tenantCheck = checkSource(tenant);
+  const tenantIdx = tenantCheck.diagnostics.findIndex((d) => d.code === "E430_TENANT_ISOLATION");
+  const one = applyFixes(tenant, tenantCheck.diagnostics, { index: tenantIdx });
+  assert.equal(one.applied, 1);
+  assert.match(one.source, /ctx\.tenant/);
+
+  const sarif = JSON.parse(toSarif([{ file: "examples/05-break-secret.nori", diagnostics: secretCheck.diagnostics }]));
+  assert.equal(sarif.version, "2.1.0");
+  assert.equal(sarif.runs[0].tool.driver.name, "nori");
+  assert.ok(sarif.runs[0].results.some((r) => r.ruleId === "E420_SECRET_LEAK"));
+  assert.equal(sarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "examples/05-break-secret.nori");
+
+  const files = [
+    ...readdirSync(resolve(root, "examples")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples", f)),
+    ...readdirSync(resolve(root, "examples/rosetta")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples/rosetta", f)),
+  ];
+  for (const file of files) {
+    const src = readFileSync(file, "utf8");
+    const formatted = formatSource(src);
+    assert.equal(formatSource(formatted), formatted, file + " not idempotent");
+    const before = checkSource(src);
+    const after = checkSource(formatted);
+    assert.equal(after.status, before.status, file);
+    assert.deepEqual(after.diagnostics.map((d) => d.code), before.diagnostics.map((d) => d.code), file);
+    assert.equal(formatted.endsWith("\n"), true);
+    assert.equal(formatted.endsWith("\n\n"), false);
+    assert.equal(/[ \t]+\n/.test(formatted), false);
+  }
+
+  const messy = "mod t\nfn f(x:f64)->f64{ret x}\n";
+  const formattedMessy = formatSource(messy);
+  assert.match(formattedMessy, /fn f\(x: f64\) -> f64/);
+  assert.equal(checkSource(formattedMessy).status, "ok");
 });
 

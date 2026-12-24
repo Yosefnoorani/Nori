@@ -4,6 +4,7 @@ import type {
 import { isSecretType, typeToString, typesEqual, unwrapSecret } from "./ast.js";
 import { checkCompat } from "./compat.js";
 import { diag, failResult, okResult, type CheckResult, type Diagnostic } from "./diagnostics.js";
+import { attachFixes } from "./fixmeta.js";
 import { parse } from "./parser.js";
 import { isStdlibOp, SYMBOL_FIRST_ARG } from "./builtins.js";
 import {
@@ -1109,70 +1110,14 @@ export function verifyModule(mod: ModuleAst): CheckResult {
 export function checkSource(source: string): CheckResult {
   const parsed = parse(source);
   if (!parsed.ast || parsed.diagnostics.length > 0) {
-    return failResult(parsed.diagnostics.length ? parsed.diagnostics : [diag({
+    const diagnostics = parsed.diagnostics.length ? parsed.diagnostics : [diag({
       fn: null, instr: null, code: "E100_PARSE",
       message: "parse failed",
       fix_hint: "Fix syntax errors.",
       line: 1,
-    })]);
+    })];
+    return failResult(attachFixes(source, diagnostics));
   }
-  return verifyModule(parsed.ast);
-}
-
-export function applyFixes(source: string, diagnostics: Diagnostic[]): string {
-  const lines = source.split("\n");
-  const patches = diagnostics.filter((d) => d.fix && d.fix.replacement !== undefined);
-  // Apply tenant isolation by rewriting the query line block if hint says so.
-  for (const d of diagnostics) {
-    if (d.code === "E430_TENANT_ISOLATION") {
-      for (let i = 0; i < lines.length; i++) {
-        const l = lines[i]!;
-        if (l.includes("where ") && !l.includes("ctx.tenant") && !l.includes("tenant =")) {
-          lines[i] = l.replace(/\s*$/, " and tenant = ctx.tenant");
-        } else if (l.trim().startsWith("where ") && !lines.slice(i, i + 3).join(" ").includes("ctx.tenant")) {
-          lines[i] = `${l} and tenant = ctx.tenant`;
-        }
-      }
-    }
-    if (d.code === "E420_SECRET_LEAK") {
-      const idx = d.line - 1;
-      if (idx >= 0 && idx < lines.length && /^\s*log\s+/.test(lines[idx]!)) {
-        lines[idx] = `  // fixed: secret is not logged`;
-      }
-    }
-    if (d.code === "E710_AI_BUDGET_REQUIRED") {
-      for (let i = 0; i < lines.length; i++) {
-        if (lines[i]!.includes("fn ") && lines[i]!.includes("(") && !lines[i]!.includes("LlmCap")) {
-          lines[i] = lines[i]!.replace("(", "(cap llm: LlmCap<0.02, 3000>, ");
-        }
-      }
-    }
-    if (d.code === "E410_CAPABILITY_DENIED") {
-      const m = /Add parameter 'cap ([^']+)'/.exec(d.fix_hint) ?? /cap ([A-Za-z0-9_]+): Table<([^>]+)>/.exec(d.fix_hint);
-      if (d.fix_hint.includes("Table<")) {
-        const tm = /Table<([^>]+)>/.exec(d.fix_hint);
-        const table = tm?.[1];
-        if (table) {
-          for (let i = 0; i < lines.length; i++) {
-            if (d.fn && lines[i]!.includes(`fn ${d.fn}(`) && !lines[i]!.includes(`Table<${table}>`)) {
-              lines[i] = lines[i]!.replace("(", `(cap ${table}: Table<${table}>, `);
-            }
-          }
-        }
-      } else if (d.fix_hint.includes("Domain")) {
-        const dm = /cap ([A-Za-z0-9_]+): Domain/.exec(d.fix_hint);
-        const domain = dm?.[1];
-        if (domain) {
-          for (let i = 0; i < lines.length; i++) {
-            if (d.fn && lines[i]!.includes(`fn ${d.fn}(`) && !lines[i]!.includes(`cap ${domain}`)) {
-              lines[i] = lines[i]!.replace("(", `(cap ${domain}: Domain, `);
-            }
-          }
-        }
-      }
-      void m;
-    }
-  }
-  void patches;
-  return lines.join("\n");
+  const result = verifyModule(parsed.ast);
+  return { ...result, diagnostics: attachFixes(source, result.diagnostics) };
 }

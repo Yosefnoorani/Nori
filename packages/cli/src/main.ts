@@ -8,12 +8,16 @@ import {
   compileSource,
   createCache,
   decodeNrb,
+  formatDiagnosticPretty,
+  formatSource,
   formatValue,
   hexDump,
   humanView,
   parse,
   runModule,
   runSim,
+  toSarif,
+  type Diagnostic,
 } from "@nori/core";
 import { SqliteRuntimeHost, startServer } from "./host.js";
 
@@ -21,7 +25,24 @@ function usage(): never {
   console.error(`nori <command> [args]
 
 Commands:
-  check <file.nori> [--json]
+  check <file.nori...> [--json] [--format sarif]
+      Parse and verify one or more Nori files.
+      Default output is human-readable diagnostics with file:line:col and carets.
+      --json emits the structured CheckResult.
+      --format sarif emits SARIF 2.1.0 JSON.
+
+  fix <file.nori> [--write] [--json]
+      Apply safe machine-applicable fixes.
+      Prints patched source unless --write updates the file in place.
+      --json reports { source, applied, diagnostics, before, after }.
+      Exits non-zero if errors remain after fixing.
+
+  fmt <file.nori...> [--check] [--write]
+      Canonically format Nori files.
+      Default prints formatted source.
+      --check exits non-zero if any file differs from canonical format.
+      --write updates files in place.
+
   build <file.nori> [-o out.nrb]
   run <file.nori> [--fn name] [--db path] [--tenant id] [--idempotency-key key]
   serve <file.nori> [--port 3000] [--db ./nori.db]
@@ -29,6 +50,8 @@ Commands:
   view <file.nori>
   bench
   compat <old.nori> <new.nori>
+  decode <file.nrb>
+  hex <file.nori>
 `);
   process.exit(2);
 }
@@ -37,26 +60,91 @@ function read(path: string): string {
   return readFileSync(resolve(path), "utf8");
 }
 
+function filesFrom(argv: string[], cmd: string): string[] {
+  return argv.filter((a) => a !== cmd && !a.startsWith("-") && a !== "sarif");
+}
+
+function errorCount(diagnostics: Diagnostic[]): number {
+  return diagnostics.filter((d) => d.status === "error").length;
+}
+
 async function main(argv: string[]): Promise<void> {
   const cmd = argv[0];
-  if (!cmd) usage();
+  if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") usage();
 
   if (cmd === "check") {
     const json = argv.includes("--json");
-    const file = argv.find((a) => !a.startsWith("-") && a !== "check");
-    if (!file) usage();
-    const result = checkSource(read(file));
-    if (json) {
-      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
-    } else if (result.status === "ok") {
-      console.log(`ok  ${file}`);
+    const formatFlag = argv.indexOf("--format");
+    const format = formatFlag >= 0 ? argv[formatFlag + 1] : undefined;
+    const files = filesFrom(argv, "check").filter((f) => f !== format);
+    if (!files.length) usage();
+    const reports = files.map((file) => ({ file, source: read(file), result: checkSource(read(file)) }));
+    const failed = reports.some((r) => r.result.status !== "ok");
+    if (format === "sarif") {
+      process.stdout.write(toSarif(reports.map((r) => ({ file: r.file, diagnostics: r.result.diagnostics }))) + "\n");
+    } else if (json) {
+      const payload = reports.length === 1 ? reports[0]!.result : reports.map((r) => ({ file: r.file, ...r.result }));
+      process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
     } else {
-      for (const d of result.diagnostics) {
-        console.log(`${d.code}  ${file}:${d.line}  ${d.message}`);
-        if (d.fix_hint) console.log(`  hint: ${d.fix_hint}`);
+      for (const r of reports) {
+        if (r.result.status === "ok") {
+          console.log(`ok  ${r.file}`);
+          continue;
+        }
+        for (const d of r.result.diagnostics) {
+          if (d.status === "ok") continue;
+          console.log(formatDiagnosticPretty(r.source, d, r.file));
+          console.log("");
+        }
       }
     }
-    process.exit(result.status === "ok" ? 0 : 1);
+    process.exit(failed ? 1 : 0);
+  }
+
+  if (cmd === "fix") {
+    const file = argv.find((a) => a !== "fix" && !a.startsWith("-"));
+    if (!file) usage();
+    const src = read(file);
+    const before = checkSource(src);
+    const fixed = applyFixes(src, before.diagnostics);
+    const afterErrors = errorCount(fixed.diagnostics);
+    if (argv.includes("--write")) writeFileSync(resolve(file), fixed.source);
+    if (argv.includes("--json")) {
+      process.stdout.write(JSON.stringify({
+        source: fixed.source,
+        applied: fixed.applied,
+        diagnostics: fixed.diagnostics,
+        before: errorCount(before.diagnostics),
+        after: afterErrors,
+      }, null, 2) + "\n");
+    } else {
+      if (!argv.includes("--write")) process.stdout.write(fixed.source.endsWith("\n") ? fixed.source : fixed.source + "\n");
+      console.error(`fixed ${file}: applied ${fixed.applied}, errors ${errorCount(before.diagnostics)} -> ${afterErrors}`);
+    }
+    process.exit(afterErrors ? 1 : 0);
+  }
+
+  if (cmd === "fmt") {
+    const files = filesFrom(argv, "fmt");
+    if (!files.length) usage();
+    const check = argv.includes("--check");
+    const write = argv.includes("--write");
+    let dirty = false;
+    for (const file of files) {
+      const src = read(file);
+      const formatted = formatSource(src);
+      if (formatted !== src) dirty = true;
+      if (check) {
+        if (formatted !== src) console.error(`needs format  ${file}`);
+        else console.log(`ok  ${file}`);
+      } else if (write) {
+        if (formatted !== src) writeFileSync(resolve(file), formatted);
+        console.log(`formatted  ${file}`);
+      } else {
+        process.stdout.write(formatted);
+      }
+    }
+    process.exit(check && dirty ? 1 : 0);
   }
 
   if (cmd === "build") {
@@ -202,15 +290,6 @@ async function main(argv: string[]): Promise<void> {
     const compiled = compileSource(read(file));
     if (!compiled.nrb) process.exit(1);
     console.log(hexDump(compiled.nrb));
-    return;
-  }
-
-  if (cmd === "fix") {
-    const file = argv[1];
-    if (!file) usage();
-    const src = read(file);
-    const result = checkSource(src);
-    process.stdout.write(applyFixes(src, result.diagnostics));
     return;
   }
 

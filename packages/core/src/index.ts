@@ -13,6 +13,10 @@ export * from "./runtime.js";
 export * from "./sim.js";
 export * from "./human.js";
 export * from "./compile.js";
+export * from "./format.js";
+export * from "./fixes.js";
+export * from "./fixmeta.js";
+export * from "./inspect.js";
 
 export const NORI_VERSION = "0.1.0";
 export const NORI_SPEC_SUMMARY = `Nori v0.1 is an AI-native language: flat SSA, capability security, secret taint, tenant isolation, structured queries, .nrb binaries, and real Wasm.`;
