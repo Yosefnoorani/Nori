@@ -18,8 +18,8 @@ The same core runs in the CLI, a stdio MCP server (`nori-mcp`), and a browser pl
 
 Measured here: cold compile **0.277 ms**, incremental cache hit **0.001 ms**, 50-fn partial edit **7.606×** faster, Wasm loop **18.988×** faster than the interpreter, 10,000-run durable crash simulation **2.311 ms** with **0** double-charges. **128/128** tests passing.
 
-Repo: (paste URL)
-Playground: (paste URL)
+Repo: https://github.com/Yosefnoorani/Nori
+Playground: https://yosefnoorani.github.io/Nori/
 
 Happy to hear where the verifier is too strict or too loose.
 

@@ -2,6 +2,7 @@
   "name": "@nori/cli",
   "version": "0.1.0",
   "description": "Nori command-line toolchain",
+  "license": "MIT",
   "type": "module",
   "main": "./dist/main.js",
   "types": "./dist/main.d.ts",
@@ -18,7 +19,9 @@
   "bin": {
     "nori": "./dist/main.js"
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "engines": {
     "node": ">=22"
   },

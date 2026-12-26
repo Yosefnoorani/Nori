@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Nori v0.1 — AI-native programming language toolchain",
+  "license": "MIT",
   "type": "module",
   "workspaces": [
     "packages/core",
@@ -21,7 +22,7 @@
     "playground": "npm run dev -w @nori/playground",
     "nori": "node packages/cli/dist/main.js",
     "pack:check": "npm pack --dry-run -w @nori/core && npm pack --dry-run -w @nori/cli && npm pack --dry-run -w @nori/mcp",
-    "typecheck": "npm run typecheck -w @nori/core && npm run typecheck -w @nori/cli && npm run typecheck -w @nori/mcp && npm run typecheck -w @nori/playground"
+    "typecheck": "npm run build:core && npm run typecheck -w @nori/core && npm run typecheck -w @nori/cli && npm run typecheck -w @nori/mcp && npm run typecheck -w @nori/playground"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

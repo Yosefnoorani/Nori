@@ -96,8 +96,8 @@ export function App() {
           <p className={`text-sm ${muted}`}>Verify, hash, compile Wasm, and simulate — in the browser.</p>
         </div>
         <div className="flex gap-2">
-          <a className={`px-3 py-1.5 rounded-full text-sm border ${panel}`} href="/NORI-SPEC.md">Spec</a>
-          <a className={`px-3 py-1.5 rounded-full text-sm border ${panel}`} href="/llms.txt">llms.txt</a>
+          <a className={`px-3 py-1.5 rounded-full text-sm border ${panel}`} href="./NORI-SPEC.md">Spec</a>
+          <a className={`px-3 py-1.5 rounded-full text-sm border ${panel}`} href="./llms.txt">llms.txt</a>
           <button className={`px-3 py-1.5 rounded-full text-sm border ${panel}`} onClick={() => setTheme(dark ? "light" : "dark")}>
             {dark ? "Light" : "Dark"}
           </button>
