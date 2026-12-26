@@ -14,10 +14,10 @@ import {
   type CheckResult,
   type Diagnostic,
   type RuntimeValue,
-} from "@nori/core";
+} from "@verlo/core";
 import { PRESETS } from "./presets";
 
-type Tab = "verifier" | "nrb" | "wasm" | "human" | "sim";
+type Tab = "verifier" | "vrb" | "wasm" | "human" | "sim";
 
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
@@ -91,12 +91,12 @@ export function App() {
     <div className={`min-h-screen ${shell}`}>
       <header className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-black/10">
         <div>
-          <div className="text-xs tracking-[0.25em] uppercase opacity-70">Nori v0.1</div>
+          <div className="text-xs tracking-[0.25em] uppercase opacity-70">Verlo v0.1</div>
           <h1 className="text-2xl font-semibold">Playground</h1>
           <p className={`text-sm ${muted}`}>Verify, hash, compile Wasm, and simulate — in the browser.</p>
         </div>
         <div className="flex gap-2">
-          <a className={`px-3 py-1.5 rounded-full text-sm border ${panel}`} href="./NORI-SPEC.md">Spec</a>
+          <a className={`px-3 py-1.5 rounded-full text-sm border ${panel}`} href="./VERLO-SPEC.md">Spec</a>
           <a className={`px-3 py-1.5 rounded-full text-sm border ${panel}`} href="./llms.txt">llms.txt</a>
           <button className={`px-3 py-1.5 rounded-full text-sm border ${panel}`} onClick={() => setTheme(dark ? "light" : "dark")}>
             {dark ? "Light" : "Dark"}
@@ -120,7 +120,7 @@ export function App() {
       <main className="grid lg:grid-cols-2 gap-4 px-5 pb-8">
         <section className={`rounded-2xl border ${panel} overflow-hidden`}>
           <div className="px-4 py-2 text-sm flex justify-between items-center gap-2">
-            <span>Editor · .nori</span>
+            <span>Editor · .verlo</span>
             <div className="flex items-center gap-2">
               <button className={`px-3 py-1 rounded-full text-xs border ${panel}`} onClick={formatEditor}>
                 Format
@@ -140,7 +140,7 @@ export function App() {
           <div className="flex flex-wrap gap-1 p-2 border-b border-black/10">
             {([
               ["verifier", "Verifier"],
-              ["nrb", ".nrb"],
+              ["vrb", ".vrb"],
               ["wasm", "Wasm"],
               ["human", "Human view"],
               ["sim", "Simulator"],
@@ -177,15 +177,15 @@ export function App() {
               </div>
             )}
 
-            {tab === "nrb" && (
+            {tab === "vrb" && (
               <div>
-                <p className={muted}>Magic `\0nori` · {compiled.nrb?.length ?? 0} bytes</p>
+                <p className={muted}>Magic `\0verlo` · {compiled.vrb?.length ?? 0} bytes</p>
                 <ul className="my-2">
                   {compiled.hashes.map((h) => (
                     <li key={h.name}><code>{h.name}</code> sha256:{h.hash}</li>
                   ))}
                 </ul>
-                <pre className="text-xs whitespace-pre-wrap">{compiled.nrb ? hexDump(compiled.nrb) : "compile failed"}</pre>
+                <pre className="text-xs whitespace-pre-wrap">{compiled.vrb ? hexDump(compiled.vrb) : "compile failed"}</pre>
               </div>
             )}
 

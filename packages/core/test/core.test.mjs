@@ -8,9 +8,9 @@ import {
   checkSource,
   compileSource,
   createCache,
-  decodeNrb,
-  encodeNrb,
-  roundTripNrb,
+  decodeVrb,
+  encodeVrb,
+  roundTripVrb,
   runModule,
   defaultHost,
   runSim,
@@ -20,7 +20,7 @@ import {
   decodeUleb128,
   wasmMagicOk,
   runWasmExport,
-  NRB_MAGIC,
+  VRB_MAGIC,
   applyFixes,
   checkCompatModules,
   verifyModule,
@@ -47,33 +47,33 @@ test("uleb128 round trip", () => {
   }
 });
 
-test("nrb magic is \\0nori", () => {
-  assert.deepEqual([...NRB_MAGIC], [0x00, 0x6e, 0x6f, 0x72, 0x69]);
+test("vrb magic is \\0verlo", () => {
+  assert.deepEqual([...VRB_MAGIC], [0x00, 0x76, 0x65, 0x72, 0x6c, 0x6f]);
 });
 
 test("examples parse and round-trip", () => {
-  for (const name of ["01-numeric.nori", "02-billing.nori", "03-tenant.nori", "04-ai-budget.nori", "05-break-secret.nori", "06-break-tenant.nori"]) {
+  for (const name of ["01-numeric.verlo", "02-billing.verlo", "03-tenant.verlo", "04-ai-budget.verlo", "05-break-secret.verlo", "06-break-tenant.verlo"]) {
     const src = ex(name);
     const parsed = parse(src);
     assert.equal(parsed.diagnostics.length, 0, name + " " + JSON.stringify(parsed.diagnostics));
     assert.ok(parsed.ast);
-    const rt = roundTripNrb(src);
+    const rt = roundTripVrb(src);
     assert.equal(rt.ok, true, name + " " + rt.error);
-    const enc = encodeNrb(parsed.ast);
-    const dec = decodeNrb(enc.bytes);
+    const enc = encodeVrb(parsed.ast);
+    const dec = decodeVrb(enc.bytes);
     assert.equal(dec.name, parsed.ast.name);
   }
 });
 
 test("good examples verify", () => {
-  for (const name of ["01-numeric.nori", "02-billing.nori", "03-tenant.nori", "04-ai-budget.nori"]) {
+  for (const name of ["01-numeric.verlo", "02-billing.verlo", "03-tenant.verlo", "04-ai-budget.verlo"]) {
     const result = checkSource(ex(name));
     assert.equal(result.status, "ok", name + " " + JSON.stringify(result.diagnostics));
   }
 });
 
 test("secret leak is E420", () => {
-  const result = checkSource(ex("05-break-secret.nori"));
+  const result = checkSource(ex("05-break-secret.verlo"));
   assert.equal(result.status, "error");
   assert.ok(result.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"));
   const d = result.diagnostics.find((x) => x.code === "E420_SECRET_LEAK");
@@ -83,7 +83,7 @@ test("secret leak is E420", () => {
 });
 
 test("tenant, capability, and N+1 diagnostics", () => {
-  const result = checkSource(ex("06-break-tenant.nori"));
+  const result = checkSource(ex("06-break-tenant.verlo"));
   const codes = result.diagnostics.map((d) => d.code);
   assert.ok(codes.includes("E430_TENANT_ISOLATION"));
   assert.ok(codes.includes("E410_CAPABILITY_DENIED"));
@@ -167,7 +167,7 @@ schema Charge { id: str }
 });
 
 test("wasm magic and numeric execution", async () => {
-  const compiled = compileSource(ex("01-numeric.nori"));
+  const compiled = compileSource(ex("01-numeric.verlo"));
   assert.equal(compiled.ok, true);
   assert.ok(compiled.wasm);
   assert.equal(wasmMagicOk(compiled.wasm.bytes), true);
@@ -184,12 +184,12 @@ test("wasm magic and numeric execution", async () => {
 });
 
 test("wasm pre guard traps", async () => {
-  const compiled = compileSource(ex("01-numeric.nori"));
+  const compiled = compileSource(ex("01-numeric.verlo"));
   await assert.rejects(() => runWasmExport(compiled.wasm.bytes, "taxed", [-1, 0.2]));
 });
 
 test("billing run and durable sim", async () => {
-  const src = ex("02-billing.nori");
+  const src = ex("02-billing.verlo");
   const ast = parse(src).ast;
   const run = await runModule(ast, {
     fn: "charge",
@@ -205,7 +205,7 @@ test("billing run and durable sim", async () => {
 });
 
 test("human view includes audit", () => {
-  const view = humanView(parse(ex("02-billing.nori")).ast);
+  const view = humanView(parse(ex("02-billing.verlo")).ast);
   assert.match(view.pseudocode, /function charge/);
   assert.match(view.auditText, /Security audit/);
   assert.ok(view.audit.tables.includes("charges"));
@@ -213,7 +213,7 @@ test("human view includes audit", () => {
 
 test("incremental cache reuses unchanged functions", () => {
   const cache = createCache();
-  const src = ex("01-numeric.nori");
+  const src = ex("01-numeric.verlo");
   const first = compileSource(src, cache);
   assert.equal(first.rebuilt.length, 3);
   const second = compileSource(src, cache);
@@ -231,20 +231,20 @@ function bytesEqual(a, b) {
 }
 
 test("partial-edit incremental compile matches cold bytes", () => {
-  const src = ex("01-numeric.nori");
+  const src = ex("01-numeric.verlo");
   const cache = createCache();
   compileSource(src, cache);
   const edited = src.replace("add.f64 price %0", "add.f64 price price");
   const incremental = compileSource(edited, cache);
   const cold = compileSource(edited);
-  assert.equal(bytesEqual(incremental.nrb, cold.nrb), true);
+  assert.equal(bytesEqual(incremental.vrb, cold.vrb), true);
   assert.equal(bytesEqual(incremental.wasm.bytes, cold.wasm.bytes), true);
   assert.deepEqual(incremental.hashes, cold.hashes);
 
   const shifted = `// pad\n${edited}`;
   const shiftedInc = compileSource(shifted, cache);
   const shiftedCold = compileSource(shifted);
-  assert.equal(bytesEqual(shiftedInc.nrb, shiftedCold.nrb), true);
+  assert.equal(bytesEqual(shiftedInc.vrb, shiftedCold.vrb), true);
   assert.equal(bytesEqual(shiftedInc.wasm.bytes, shiftedCold.wasm.bytes), true);
   assert.deepEqual(shiftedInc.hashes, shiftedCold.hashes);
 });
@@ -287,7 +287,7 @@ fn id(x: f64) -> f64 { ret x }
   const edited = src.replace("text: str", "text: str\n  code: str");
   const incremental = compileSource(edited, cache);
   const cold = compileSource(edited);
-  assert.equal(bytesEqual(incremental.nrb, cold.nrb), true);
+  assert.equal(bytesEqual(incremental.vrb, cold.vrb), true);
   assert.equal(bytesEqual(incremental.wasm.bytes, cold.wasm.bytes), true);
   assert.deepEqual(incremental.hashes, cold.hashes);
   assert.ok(incremental.reused.includes("id"));
@@ -320,7 +320,7 @@ schema V2 { id: str }
 });
 
 test("applyFixes can add tenant predicate", () => {
-  const src = ex("06-break-tenant.nori");
+  const src = ex("06-break-tenant.verlo");
   const result = checkSource(src);
   const fixed = applyFixes(src, result.diagnostics);
   assert.match(fixed.source, /ctx.tenant/);
@@ -328,7 +328,7 @@ test("applyFixes can add tenant predicate", () => {
 });
 
 test("phi loops compute gcd and factorial", async () => {
-  const src = readFileSync(resolve(root, "examples/rosetta/01_math_algorithms.nori"), "utf8");
+  const src = readFileSync(resolve(root, "examples/rosetta/01_math_algorithms.verlo"), "utf8");
   assert.equal(checkSource(src).status, "ok");
   const ast = parse(src).ast;
   const gcd = await runModule(ast, { fn: "gcd", args: [{ t: "i64", v: 48n }, { t: "i64", v: 18n }], preferWasm: false });
@@ -340,7 +340,7 @@ test("phi loops compute gcd and factorial", async () => {
 });
 
 test("DbRead tenant capability and batched query verify", () => {
-  const src = readFileSync(resolve(root, "examples/rosetta/06_databases_sql.nori"), "utf8");
+  const src = readFileSync(resolve(root, "examples/rosetta/06_databases_sql.verlo"), "utf8");
   const result = checkSource(src);
   assert.equal(result.status, "ok", JSON.stringify(result.diagnostics));
   const parsed = parse(src);
@@ -349,7 +349,7 @@ test("DbRead tenant capability and batched query verify", () => {
 });
 
 test("HMAC-SHA256 webhook sign and verify", async () => {
-  const src = readFileSync(resolve(root, "examples/rosetta/08_web_apis_security.nori"), "utf8");
+  const src = readFileSync(resolve(root, "examples/rosetta/08_web_apis_security.verlo"), "utf8");
   assert.equal(checkSource(src).status, "ok");
   const ast = parse(src).ast;
   const key = { t: "secret", v: { t: "str", v: "key" } };
@@ -551,14 +551,14 @@ fn pay(cap payments: Domain, body: str) -> str {
 });
 
 test("frame stats and durable 10k sim", async () => {
-  const ds = readFileSync(resolve(root, "examples/rosetta/07_data_science_r.nori"), "utf8");
+  const ds = readFileSync(resolve(root, "examples/rosetta/07_data_science_r.verlo"), "utf8");
   const mean = await runModule(parse(ds).ast, {
     fn: "mean_xs",
     args: [{ t: "slice_f64", v: [1, 2, 3, 4] }],
     preferWasm: false,
   });
   assert.equal(mean.value.v, 2.5);
-  const ai = readFileSync(resolve(root, "examples/rosetta/09_ai_durable_sim.nori"), "utf8");
+  const ai = readFileSync(resolve(root, "examples/rosetta/09_ai_durable_sim.verlo"), "utf8");
   assert.equal(checkSource(ai).status, "ok");
   const report = runSim(parse(ai).ast);
   assert.equal(report.runs, 10000);
@@ -786,7 +786,7 @@ fn joined(cap charges: Table<charges>, cap customers: Table<customers>) -> charg
   assert.ok(noJoinTenant.diagnostics.some((d) => d.code === "E430_TENANT_ISOLATION"), JSON.stringify(noJoinTenant.diagnostics));
   assert.ok(noJoinTenant.diagnostics.some((d) => d.message.includes("customers")), JSON.stringify(noJoinTenant.diagnostics));
 
-  const sql = readFileSync(resolve(root, "examples/rosetta/06_databases_sql.nori"), "utf8");
+  const sql = readFileSync(resolve(root, "examples/rosetta/06_databases_sql.verlo"), "utf8");
   assert.equal(checkSource(sql).status, "ok", JSON.stringify(checkSource(sql).diagnostics));
   const ast = parse(sql).ast;
   const joined = await runModule(ast, { fn: "joined_charges", preferWasm: false });
@@ -1222,7 +1222,7 @@ fn wrap(cap llm: LlmCap<0.05, 5000>) -> f64 {
   assert.equal(strongIndirect.status, "ok", JSON.stringify(strongIndirect.diagnostics));
 });
 
-function skipNrbString(bytes, offset) {
+function skipVrbString(bytes, offset) {
   let n = 0;
   let shift = 0;
   let i = offset;
@@ -1235,10 +1235,10 @@ function skipNrbString(bytes, offset) {
   return i + n;
 }
 
-test("nrb lossless round-trip covers every example, negative i64, and rejects corrupt buffers", () => {
+test("vrb lossless round-trip covers every example, negative i64, and rejects corrupt buffers", () => {
   const files = [
-    ...readdirSync(resolve(root, "examples")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples", f)),
-    ...readdirSync(resolve(root, "examples/rosetta")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples/rosetta", f)),
+    ...readdirSync(resolve(root, "examples")).filter((f) => f.endsWith(".verlo")).map((f) => resolve(root, "examples", f)),
+    ...readdirSync(resolve(root, "examples/rosetta")).filter((f) => f.endsWith(".verlo")).map((f) => resolve(root, "examples/rosetta", f)),
   ].sort();
   assert.ok(files.length >= 15);
   for (const file of files) {
@@ -1246,10 +1246,10 @@ test("nrb lossless round-trip covers every example, negative i64, and rejects co
     const parsed = parse(src);
     assert.equal(parsed.diagnostics.length, 0, file + " " + JSON.stringify(parsed.diagnostics));
     assert.ok(parsed.ast);
-    const enc1 = encodeNrb(parsed.ast);
-    const enc2 = encodeNrb(parsed.ast);
+    const enc1 = encodeVrb(parsed.ast);
+    const enc2 = encodeVrb(parsed.ast);
     assert.deepEqual(enc1.hashes, enc2.hashes, file);
-    const dec = decodeNrb(enc1.bytes);
+    const dec = decodeVrb(enc1.bytes);
     assert.equal(astCanonical(dec), astCanonical(parsed.ast), file);
     const original = verifyModule(parsed.ast);
     const decoded = verifyModule(dec);
@@ -1257,7 +1257,7 @@ test("nrb lossless round-trip covers every example, negative i64, and rejects co
     if (!file.includes("break-")) {
       assert.equal(decoded.status, "ok", file + " " + JSON.stringify(decoded.diagnostics));
     }
-    const rt = roundTripNrb(src);
+    const rt = roundTripVrb(src);
     assert.equal(rt.ok, true, file + " " + rt.error);
   }
 
@@ -1270,27 +1270,27 @@ fn f() -> i64 {
 `;
   const negParsed = parse(negSrc);
   assert.equal(negParsed.diagnostics.length, 0, JSON.stringify(negParsed.diagnostics));
-  const negEnc = encodeNrb(negParsed.ast);
-  const negDec = decodeNrb(negEnc.bytes);
+  const negEnc = encodeVrb(negParsed.ast);
+  const negDec = decodeVrb(negEnc.bytes);
   assert.equal(astCanonical(negDec), astCanonical(negParsed.ast));
   const add = negDec.decls.find((d) => d.kind === "fn").body.find((ins) => ins.kind === "assign");
   assert.equal(add.args[0].kind, "i64");
   assert.equal(add.args[0].value, -9223372036854775807n);
   assert.equal(add.args[1].value, -3n);
 
-  const sample = parse(ex("01-numeric.nori")).ast;
-  const bytes = encodeNrb(sample).bytes;
-  assert.throws(() => decodeNrb(bytes.subarray(0, Math.max(8, Math.floor(bytes.length / 2)))), /truncated|uleb128|nrb/);
+  const sample = parse(ex("01-numeric.verlo")).ast;
+  const bytes = encodeVrb(sample).bytes;
+  assert.throws(() => decodeVrb(bytes.subarray(0, Math.max(8, Math.floor(bytes.length / 2)))), /truncated|uleb128|vrb/);
   const trailing = new Uint8Array(bytes.length + 1);
   trailing.set(bytes);
   trailing[bytes.length] = 0xff;
-  assert.throws(() => decodeNrb(trailing), /trailing bytes/);
+  assert.throws(() => decodeVrb(trailing), /trailing bytes/);
 
   const tampered = bytes.slice();
-  let off = 6;
-  off = skipNrbString(tampered, off);
-  off = skipNrbString(tampered, off);
-  off = skipNrbString(tampered, off);
+  let off = 7; // 6-byte magic \0verlo + 1-byte version
+  off = skipVrbString(tampered, off);
+  off = skipVrbString(tampered, off);
+  off = skipVrbString(tampered, off);
   let n = 0;
   let shift = 0;
   while (off < tampered.length) {
@@ -1308,18 +1308,18 @@ fn f() -> i64 {
       break;
     }
     if (tag === 1 || tag === 2) {
-      off = skipNrbString(tampered, off);
+      off = skipVrbString(tampered, off);
       while (off < tampered.length && (tampered[off++] & 0x80) !== 0) { /* skip line uleb */ }
     } else {
       break;
     }
   }
   assert.equal(foundHash, true);
-  assert.throws(() => decodeNrb(tampered), /hash mismatch/);
+  assert.throws(() => decodeVrb(tampered), /hash mismatch/);
 });
 
 test("applyFixes, formatSource, pretty diagnostics, and SARIF share one DX engine", () => {
-  const secret = ex("05-break-secret.nori");
+  const secret = ex("05-break-secret.verlo");
   const secretCheck = checkSource(secret);
   const leak = secretCheck.diagnostics.find((d) => d.code === "E420_SECRET_LEAK");
   assert.ok(leak);
@@ -1327,8 +1327,8 @@ test("applyFixes, formatSource, pretty diagnostics, and SARIF share one DX engin
   assert.equal(typeof leak.col, "number");
   assert.ok(leak.span);
   assert.ok(leak.fix);
-  const pretty = formatDiagnosticPretty(secret, leak, "examples/05-break-secret.nori");
-  assert.match(pretty, /examples\/05-break-secret\.nori:\d+:\d+: error\[E420_SECRET_LEAK\]/);
+  const pretty = formatDiagnosticPretty(secret, leak, "examples/05-break-secret.verlo");
+  assert.match(pretty, /examples\/05-break-secret\.verlo:\d+:\d+: error\[E420_SECRET_LEAK\]/);
   assert.match(pretty, /\^/);
   assert.match(pretty, /hint:/);
 
@@ -1336,22 +1336,22 @@ test("applyFixes, formatSource, pretty diagnostics, and SARIF share one DX engin
   assert.ok(fixedSecret.applied >= 1);
   assert.equal(fixedSecret.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"), false);
 
-  const tenant = ex("06-break-tenant.nori");
+  const tenant = ex("06-break-tenant.verlo");
   const tenantCheck = checkSource(tenant);
   const tenantIdx = tenantCheck.diagnostics.findIndex((d) => d.code === "E430_TENANT_ISOLATION");
   const one = applyFixes(tenant, tenantCheck.diagnostics, { index: tenantIdx });
   assert.equal(one.applied, 1);
   assert.match(one.source, /ctx\.tenant/);
 
-  const sarif = JSON.parse(toSarif([{ file: "examples/05-break-secret.nori", diagnostics: secretCheck.diagnostics }]));
+  const sarif = JSON.parse(toSarif([{ file: "examples/05-break-secret.verlo", diagnostics: secretCheck.diagnostics }]));
   assert.equal(sarif.version, "2.1.0");
-  assert.equal(sarif.runs[0].tool.driver.name, "nori");
+  assert.equal(sarif.runs[0].tool.driver.name, "verlo");
   assert.ok(sarif.runs[0].results.some((r) => r.ruleId === "E420_SECRET_LEAK"));
-  assert.equal(sarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "examples/05-break-secret.nori");
+  assert.equal(sarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, "examples/05-break-secret.verlo");
 
   const files = [
-    ...readdirSync(resolve(root, "examples")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples", f)),
-    ...readdirSync(resolve(root, "examples/rosetta")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples/rosetta", f)),
+    ...readdirSync(resolve(root, "examples")).filter((f) => f.endsWith(".verlo")).map((f) => resolve(root, "examples", f)),
+    ...readdirSync(resolve(root, "examples/rosetta")).filter((f) => f.endsWith(".verlo")).map((f) => resolve(root, "examples/rosetta", f)),
   ];
   for (const file of files) {
     const src = readFileSync(file, "utf8");

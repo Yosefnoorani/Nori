@@ -5,9 +5,9 @@ export interface FunctionCacheEntry {
   hash: string;
   line: number;
   source?: string;
-  nrbPayload: Uint8Array;
-  nrbHashBytes: Uint8Array;
-  nrbHashHex: string;
+  vrbPayload: Uint8Array;
+  vrbHashBytes: Uint8Array;
+  vrbHashHex: string;
   wasmReady: boolean;
   wasmCode: Uint8Array | null;
   wasmExport: WasmExport | null;

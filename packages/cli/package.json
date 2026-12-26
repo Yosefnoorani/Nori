@@ -1,7 +1,7 @@
 {
-  "name": "@nori/cli",
+  "name": "@verlo/cli",
   "version": "0.1.0",
-  "description": "Nori command-line toolchain",
+  "description": "Verlo command-line toolchain",
   "license": "MIT",
   "type": "module",
   "main": "./dist/main.js",
@@ -17,7 +17,7 @@
     }
   },
   "bin": {
-    "nori": "./dist/main.js"
+    "verlo": "./dist/main.js"
   },
   "files": [
     "dist"
@@ -26,11 +26,35 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@nori/core": "0.1.0"
+    "@verlo/core": "0.1.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.mjs"
-  }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yosefnoorani/Verlo.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://yosefnoorani.github.io/Verlo/",
+  "bugs": {
+    "url": "https://github.com/Yosefnoorani/Verlo/issues"
+  },
+  "keywords": [
+    "verlo",
+    "cli",
+    "ai-native",
+    "programming-language",
+    "compiler",
+    "lsp",
+    "language-server",
+    "webassembly",
+    "llm"
+  ],
+  "author": "Yosef Noorani"
 }

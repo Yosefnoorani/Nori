@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkSource, formatSource } from "@nori/core";
+import { checkSource, formatSource } from "@verlo/core";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const cli = resolve(root, "packages/cli/dist/main.js");
@@ -68,8 +68,8 @@ function neededFunctions(source, start) {
   return need;
 }
 
-test("nori check reports 0 errors for every Rosetta example", () => {
-  const files = readdirSync(dir).filter((f) => f.endsWith(".nori")).sort();
+test("verlo check reports 0 errors for every Rosetta example", () => {
+  const files = readdirSync(dir).filter((f) => f.endsWith(".verlo")).sort();
   assert.equal(files.length, 9);
   for (const file of files) {
     const path = resolve(dir, file);
@@ -95,20 +95,20 @@ test("Rosetta dataset rows match source functions and check cleanly", () => {
   assert.ok(lines.length >= 80);
   const ids = new Set();
   const sources = new Map();
-  for (const file of readdirSync(dir).filter((f) => f.endsWith(".nori"))) {
-    sources.set(file.replace(/\.nori$/, ""), readFileSync(resolve(dir, file), "utf8"));
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".verlo"))) {
+    sources.set(file.replace(/\.verlo$/, ""), readFileSync(resolve(dir, file), "utf8"));
   }
   for (const line of lines) {
     const row = JSON.parse(line);
-    assert.ok(row.id && row.category && row.function_name && row.prompt && row.nori_code);
+    assert.ok(row.id && row.category && row.function_name && row.prompt && row.verlo_code);
     assert.ok(Array.isArray(row.source_languages) && row.source_languages.length > 0);
     assert.equal(ids.has(row.id), false);
     ids.add(row.id);
     const source = sources.get(row.category);
     assert.ok(source, `missing source for ${row.id}`);
     const extracted = extractFns(source).find((fn) => fn.name === row.function_name);
-    assert.ok(extracted, `${row.id} is not in ${row.category}.nori`);
-    assert.equal(row.nori_code, extracted.code, `${row.id} drifted from source`);
+    assert.ok(extracted, `${row.id} is not in ${row.category}.verlo`);
+    assert.equal(row.verlo_code, extracted.code, `${row.id} drifted from source`);
     const parent = checkSource(source);
     assert.equal(parent.status, "ok", `${row.category} ${JSON.stringify(parent.diagnostics)}`);
     const unit = moduleForFunctions(source, neededFunctions(source, row.function_name));

@@ -567,12 +567,12 @@ export function urlHostAllowed(url: string, domain: string): boolean {
 }
 
 export function encodeRuntimeValue(v: RuntimeValue): string {
-  return JSON.stringify(v, (_k, val) => (typeof val === "bigint" ? { $nori_i64: val.toString() } : val));
+  return JSON.stringify(v, (_k, val) => (typeof val === "bigint" ? { $verlo_i64: val.toString() } : val));
 }
 
 export function decodeRuntimeValue(raw: string): RuntimeValue {
   return JSON.parse(raw, (_k, val) => {
-    if (val && typeof val === "object" && "$nori_i64" in val) return BigInt((val as { $nori_i64: string }).$nori_i64);
+    if (val && typeof val === "object" && "$verlo_i64" in val) return BigInt((val as { $verlo_i64: string }).$verlo_i64);
     return val;
   }) as RuntimeValue;
 }

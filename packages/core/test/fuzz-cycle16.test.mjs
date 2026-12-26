@@ -8,8 +8,8 @@ import {
   buildCfg,
   checkSource,
   computeDominators,
-  decodeNrb,
-  encodeNrb,
+  decodeVrb,
+  encodeVrb,
   findLoops,
   parse,
   runModule,
@@ -30,21 +30,21 @@ function mulberry32(seed) {
 
 function exampleFiles() {
   return [
-    ...readdirSync(resolve(root, "examples")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples", f)),
-    ...readdirSync(resolve(root, "examples/rosetta")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples/rosetta", f)),
+    ...readdirSync(resolve(root, "examples")).filter((f) => f.endsWith(".verlo")).map((f) => resolve(root, "examples", f)),
+    ...readdirSync(resolve(root, "examples/rosetta")).filter((f) => f.endsWith(".verlo")).map((f) => resolve(root, "examples/rosetta", f)),
   ].sort();
 }
 
-test("deterministic .nrb fuzzing rejects truncated, mutated, bit-flipped, and trailing-byte payloads", () => {
+test("deterministic .vrb fuzzing rejects truncated, mutated, bit-flipped, and trailing-byte payloads", () => {
   const rng = mulberry32(0xc1601337);
   const validPayloads = [];
   for (const file of exampleFiles()) {
     const src = readFileSync(file, "utf8");
     const parsed = parse(src);
     if (!parsed.ast) continue;
-    const encoded = encodeNrb(parsed.ast);
+    const encoded = encodeVrb(parsed.ast);
     // Clean round-trip must always succeed.
-    const decoded = decodeNrb(encoded.bytes);
+    const decoded = decodeVrb(encoded.bytes);
     assert.equal(decoded.name, parsed.ast.name);
     validPayloads.push(encoded.bytes);
   }
@@ -53,7 +53,7 @@ test("deterministic .nrb fuzzing rejects truncated, mutated, bit-flipped, and tr
   // 1. Every prefix truncation across a sample of valid payloads must throw cleanly.
   for (const bytes of validPayloads.slice(0, 4)) {
     for (let len = 0; len < bytes.length; len += Math.max(1, Math.floor(bytes.length / 25))) {
-      assert.throws(() => decodeNrb(bytes.subarray(0, len)), /./, "truncated len=" + len + " should fail");
+      assert.throws(() => decodeVrb(bytes.subarray(0, len)), /./, "truncated len=" + len + " should fail");
     }
   }
 
@@ -62,7 +62,7 @@ test("deterministic .nrb fuzzing rejects truncated, mutated, bit-flipped, and tr
     const extended = new Uint8Array(bytes.length + 1);
     extended.set(bytes);
     extended[bytes.length] = 0xaa;
-    assert.throws(() => decodeNrb(extended));
+    assert.throws(() => decodeVrb(extended));
   }
 
   // 3. 300 seeded bit-flip / byte-mutation / random-buffer cases must never crash or hang.
@@ -70,7 +70,7 @@ test("deterministic .nrb fuzzing rejects truncated, mutated, bit-flipped, and tr
     const mode = i % 3;
     let buf;
     if (mode === 0) {
-      // Bit-flip inside a valid NRB payload.
+      // Bit-flip inside a valid VRB payload.
       const base = validPayloads[Math.floor(rng() * validPayloads.length)];
       buf = new Uint8Array(base);
       const pos = Math.floor(rng() * buf.length);
@@ -88,11 +88,11 @@ test("deterministic .nrb fuzzing rejects truncated, mutated, bit-flipped, and tr
       const len = Math.floor(rng() * 128);
       buf = new Uint8Array(len);
       for (let j = 0; j < len; j++) buf[j] = Math.floor(rng() * 256);
-      if (len >= 5 && rng() < 0.5) buf.set([0x00, 0x6e, 0x6f, 0x72, 0x69], 0);
+      if (len >= 6 && rng() < 0.5) buf.set([0x00, 0x76, 0x65, 0x72, 0x6c, 0x6f], 0);
     }
 
     try {
-      const ast = decodeNrb(buf);
+      const ast = decodeVrb(buf);
       assert.ok(ast && typeof ast.name === "string");
     } catch (err) {
       assert.ok(err instanceof Error);

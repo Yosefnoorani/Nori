@@ -7,7 +7,7 @@ import { explainDiagnostic, formatExplanation, listDiagnosticCodes } from "../di
 
 const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), "../src");
 
-test("diagnostic catalog covers every E-code emitted in @nori/core", () => {
+test("diagnostic catalog covers every E-code emitted in @verlo/core", () => {
   const emitted = new Set();
   for (const name of readdirSync(srcDir)) {
     if (!name.endsWith(".ts") || name === "explain.ts") continue;

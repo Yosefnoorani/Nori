@@ -1,11 +1,11 @@
-# Nori Rosetta examples
+# Verlo Rosetta examples
 
-These nine modules show how classic and modern patterns from Python, JavaScript/TypeScript, Rust, Go, C/Assembly, SQL, and R are written in Nori. Every `.nori` file is real source: `nori check` accepts it, and the functions run on the interpreter (numeric kernels can also emit Wasm).
+These nine modules show how classic and modern patterns from Python, JavaScript/TypeScript, Rust, Go, C/Assembly, SQL, and R are written in Verlo. Every `.verlo` file is real source: `verlo check` accepts it, and the functions run on the interpreter (numeric kernels can also emit Wasm).
 
 Train or prompt from `dataset.jsonl`. Each line is one function:
 
 ```json
-{ "id", "category", "function_name", "source_languages", "prompt", "nori_code" }
+{ "id", "category", "function_name", "source_languages", "prompt", "verlo_code" }
 ```
 
 Diagnostic-repair few-shots live in `repairs.jsonl`. Each line is one broken/fixed pair:
@@ -15,27 +15,27 @@ Diagnostic-repair few-shots live in `repairs.jsonl`. Each line is one broken/fix
 ```
 
 ```bash
-node packages/cli/dist/main.js check examples/rosetta/01_math_algorithms.nori
-node packages/cli/dist/main.js run examples/rosetta/01_math_algorithms.nori --fn taxed
+node packages/cli/dist/main.js check examples/rosetta/01_math_algorithms.verlo
+node packages/cli/dist/main.js run examples/rosetta/01_math_algorithms.verlo --fn taxed
 ```
 
 ## Files
 
 | File | Topic |
 |---|---|
-| `01_math_algorithms.nori` | Arithmetic, clamp/lerp, gcd, factorial, fibonacci, power, moving average, SIMD dot / fold |
-| `02_collections_functional.nori` | map, filter, reduce/fold, zip, flat_map, group_by, sort, dedup, chunk, any/all |
-| `03_strings_json.nori` | split, join, trim, replace, regex, JSON, URL, base64 |
-| `04_errors_contracts.nori` | `result<T,E>`, `try`, fallbacks, `@pre`/`@post` |
-| `05_async_concurrency.nori` | async/await, fan-out/fan-in, rate limit, actor, `@policy` retry + circuit breaker |
-| `06_databases_sql.nori` | tables, SELECT/WHERE/JOIN/GROUP BY/ORDER BY/LIMIT, pagination, upsert, `DbRead`, batch |
-| `07_data_science_r.nori` | `frame` filter/select/mutate/summarize, stats, NA, correlation, regression, rolling window |
-| `08_web_apis_security.nori` | HTTP `route`, connector, HMAC webhook, `secret<T>`, domain cap, `@compat` |
-| `09_ai_durable_sim.nori` | `@durable` workflow, `ai.infer` + `LlmCap`, RAG / cosine, 10,000-run `sim` |
+| `01_math_algorithms.verlo` | Arithmetic, clamp/lerp, gcd, factorial, fibonacci, power, moving average, SIMD dot / fold |
+| `02_collections_functional.verlo` | map, filter, reduce/fold, zip, flat_map, group_by, sort, dedup, chunk, any/all |
+| `03_strings_json.verlo` | split, join, trim, replace, regex, JSON, URL, base64 |
+| `04_errors_contracts.verlo` | `result<T,E>`, `try`, fallbacks, `@pre`/`@post` |
+| `05_async_concurrency.verlo` | async/await, fan-out/fan-in, rate limit, actor, `@policy` retry + circuit breaker |
+| `06_databases_sql.verlo` | tables, SELECT/WHERE/JOIN/GROUP BY/ORDER BY/LIMIT, pagination, upsert, `DbRead`, batch |
+| `07_data_science_r.verlo` | `frame` filter/select/mutate/summarize, stats, NA, correlation, regression, rolling window |
+| `08_web_apis_security.verlo` | HTTP `route`, connector, HMAC webhook, `secret<T>`, domain cap, `@compat` |
+| `09_ai_durable_sim.verlo` | `@durable` workflow, `ai.infer` + `LlmCap`, RAG / cosine, 10,000-run `sim` |
 
 ## Side-by-side map
 
-| Pattern | Python / JS / other | Nori |
+| Pattern | Python / JS / other | Verlo |
 |---|---|---|
 | Taxed total | `price * (1 + rate)` | `mul.f64` then `add.f64` in `taxed` |
 | clamp | `max(lo, min(hi, x))` / `x.clamp(lo, hi)` | `clamp.f64 x lo hi` |
@@ -98,4 +98,4 @@ node packages/cli/dist/main.js run examples/rosetta/01_math_algorithms.nori --fn
 
 ## Check
 
-`packages/cli/test/rosetta.test.mjs` runs `nori check` on every file in this directory and asserts zero errors.
+`packages/cli/test/rosetta.test.mjs` runs `verlo check` on every file in this directory and asserts zero errors.

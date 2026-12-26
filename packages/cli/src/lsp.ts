@@ -5,7 +5,7 @@ import {
   formatSource,
   parse,
   type Diagnostic,
-} from "@nori/core";
+} from "@verlo/core";
 
 interface JsonRpcMessage {
   jsonrpc: "2.0";
@@ -34,7 +34,7 @@ function toLspDiagnostics(diags: Diagnostic[]): LspDiagnostic[] {
       range: toRange(d),
       severity: d.status === "error" ? 1 : 2,
       code: d.code,
-      source: "nori",
+      source: "verlo",
       message: d.fix_hint ? d.message + " (" + d.fix_hint + ")" : d.message,
     }));
 }
@@ -138,7 +138,7 @@ export function startLspServer(
           return {
             contents: {
               kind: "markdown",
-              value: "```nori\n" + mode + "\nfn " + fn.name + "(" + params + ")\n```" + intent + contracts,
+              value: "```verlo\n" + mode + "\nfn " + fn.name + "(" + params + ")\n```" + intent + contracts,
             },
           };
         }
@@ -155,11 +155,11 @@ export function startLspServer(
       reply(msg.id, {
         capabilities: {
           textDocumentSync: 1,
-          codeActionProvider: { codeActionKinds: ["quickfix", "source.fixAll.nori"] },
+          codeActionProvider: { codeActionKinds: ["quickfix", "source.fixAll.verlo"] },
           documentFormattingProvider: true,
           hoverProvider: true,
         },
-        serverInfo: { name: "nori-lsp", version: "0.1.0" },
+        serverInfo: { name: "verlo-lsp", version: "0.1.0" },
       });
       return;
     }
@@ -212,8 +212,8 @@ export function startLspServer(
       const fixed = applyFixes(doc.text);
       if (fixed.applied > 0 && fixed.source !== doc.text) {
         actions.push({
-          title: "Fix all Nori issues (" + fixed.applied + ")",
-          kind: "source.fixAll.nori",
+          title: "Fix all Verlo issues (" + fixed.applied + ")",
+          kind: "source.fixAll.verlo",
           edit: { changes: { [td.uri]: [{ range: fullDocRange(doc.text), newText: fixed.source }] } },
         });
       }

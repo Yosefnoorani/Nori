@@ -7,16 +7,16 @@ import {
   parse,
   runSim,
   instantiateWasm,
-  encodeNrb,
-  decodeNrb,
+  encodeVrb,
+  decodeVrb,
   runModule,
   runWasmExport,
   getWasmModule,
 } from "../packages/core/dist/index.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const numeric = readFileSync(resolve(root, "examples/01-numeric.nori"), "utf8");
-const billing = readFileSync(resolve(root, "examples/02-billing.nori"), "utf8");
+const numeric = readFileSync(resolve(root, "examples/01-numeric.verlo"), "utf8");
+const billing = readFileSync(resolve(root, "examples/02-billing.verlo"), "utf8");
 
 function median(xs) {
   const s = [...xs].sort((a, b) => a - b);
@@ -115,10 +115,10 @@ function measurePartial(n, rounds = 40) {
 const partial20 = measurePartial(20);
 const partial50 = measurePartial(50);
 
-const nrbAst = parse(moduleN(20, false)).ast;
-const nrbRound = time(() => {
-  const enc = encodeNrb(nrbAst);
-  decodeNrb(enc.bytes);
+const vrbAst = parse(moduleN(20, false)).ast;
+const vrbRound = time(() => {
+  const enc = encodeVrb(vrbAst);
+  decodeVrb(enc.bytes);
 }, 40);
 
 const loopSrc = `mod loops
@@ -200,8 +200,8 @@ const results = {
   partial50Speedup: Number(partial50.speedup.toFixed(3)),
   partial50Reused: partial50.reused,
   partial50Rebuilt: partial50.rebuilt,
-  nrbRoundTripMedianMs: Number(nrbRound.median.toFixed(3)),
-  nrbRoundTripMinMs: Number(nrbRound.min.toFixed(3)),
+  vrbRoundTripMedianMs: Number(vrbRound.median.toFixed(3)),
+  vrbRoundTripMinMs: Number(vrbRound.min.toFixed(3)),
   wasmLoopSumTo: 1000,
   wasmLoopPerCallUs: Number(((loopWasmMs / loopIters) * 1000).toFixed(3)),
   interpLoopPerCallUs: Number(((loopJsMs / loopIters) * 1000).toFixed(3)),

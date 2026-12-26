@@ -6,9 +6,9 @@ dist-test/
 apps/playground/dist/
 coverage/
 .vite/
-*.nrb
+*.vrb
 *.wasm
 *.db
-nori.db
+verlo.db
 .env
 .env.*

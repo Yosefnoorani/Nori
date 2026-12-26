@@ -7,7 +7,7 @@ import {
   checkSource,
   compileSource,
   createCache,
-  decodeNrb,
+  decodeVrb,
   explainDiagnostic,
   formatExplanation,
   listDiagnosticCodes,
@@ -21,43 +21,43 @@ import {
   runSim,
   toSarif,
   type Diagnostic,
-} from "@nori/core";
+} from "@verlo/core";
 import { SqliteRuntimeHost, startServer } from "./host.js";
 import { startLspServer } from "./lsp.js";
 
 function usage(): never {
-  console.error(`nori <command> [args]
+  console.error(`verlo <command> [args]
 
 Commands:
-  check <file.nori...> [--json] [--format sarif]
-      Parse and verify one or more Nori files.
+  check <file.verlo...> [--json] [--format sarif]
+      Parse and verify one or more Verlo files.
       Default output is human-readable diagnostics with file:line:col and carets.
       --json emits the structured CheckResult.
       --format sarif emits SARIF 2.1.0 JSON.
 
-  fix <file.nori> [--write] [--json]
+  fix <file.verlo> [--write] [--json]
       Apply safe machine-applicable fixes.
       Prints patched source unless --write updates the file in place.
       --json reports { source, applied, diagnostics, before, after }.
       Exits non-zero if errors remain after fixing.
 
-  fmt <file.nori...> [--check] [--write]
-      Canonically format Nori files.
+  fmt <file.verlo...> [--check] [--write]
+      Canonically format Verlo files.
       Default prints formatted source.
       --check exits non-zero if any file differs from canonical format.
       --write updates files in place.
 
-  build <file.nori> [-o out.nrb]
-  run <file.nori> [--fn name] [--db path] [--tenant id] [--idempotency-key key]
-  serve <file.nori> [--port 3000] [--db ./nori.db] [--live-http]
+  build <file.verlo> [-o out.vrb]
+  run <file.verlo> [--fn name] [--db path] [--tenant id] [--idempotency-key key]
+  serve <file.verlo> [--port 3000] [--db ./verlo.db] [--live-http]
   journal list --db <path> [--tenant id]
   journal inspect --db <path> --key <key> --tenant <tenant>
-  sim <file.nori>
-  view <file.nori>
+  sim <file.verlo>
+  view <file.verlo>
   bench
-  compat <old.nori> <new.nori>
-  decode <file.nrb>
-  hex <file.nori>
+  compat <old.verlo> <new.verlo>
+  decode <file.vrb>
+  hex <file.verlo>
   explain <CODE|--list> [--json]
   lsp
 `);
@@ -159,17 +159,17 @@ async function main(argv: string[]): Promise<void> {
     const file = argv[1];
     if (!file) usage();
     const outFlag = argv.indexOf("-o");
-    const out = outFlag >= 0 ? argv[outFlag + 1] : file.replace(/\.nori$/, ".nrb");
+    const out = outFlag >= 0 ? argv[outFlag + 1] : file.replace(/\.verlo$/, ".vrb");
     if (!out) usage();
     const compiled = compileSource(read(file));
-    if (!compiled.nrb) {
+    if (!compiled.vrb) {
       console.error(JSON.stringify(compiled.check, null, 2));
       process.exit(1);
     }
-    writeFileSync(out, compiled.nrb);
-    const wasmOut = out.replace(/\.nrb$/, ".wasm");
+    writeFileSync(out, compiled.vrb);
+    const wasmOut = out.replace(/\.vrb$/, ".wasm");
     if (compiled.wasm) writeFileSync(wasmOut, compiled.wasm.bytes);
-    console.log(`built ${out} (${compiled.nrb.length} bytes)`);
+    console.log(`built ${out} (${compiled.vrb.length} bytes)`);
     for (const h of compiled.hashes) console.log(`  ${h.name}  sha256:${h.hash}`);
     if (compiled.wasm) console.log(`built ${wasmOut} (${compiled.wasm.bytes.length} bytes)`);
     if (compiled.check.status !== "ok") {
@@ -233,7 +233,7 @@ async function main(argv: string[]): Promise<void> {
     const portFlag = argv.indexOf("--port");
     const port = portFlag >= 0 ? Number(argv[portFlag + 1]) : 3000;
     const dbFlag = argv.indexOf("--db");
-    const dbPath = dbFlag >= 0 ? argv[dbFlag + 1] : "./nori.db";
+    const dbPath = dbFlag >= 0 ? argv[dbFlag + 1] : "./verlo.db";
     if (!dbPath) usage();
     const liveHttp = argv.includes("--live-http");
     const handle = await startServer({ file, port, dbPath, liveHttp });
@@ -343,7 +343,7 @@ async function main(argv: string[]): Promise<void> {
   if (cmd === "decode") {
     const file = argv[1];
     if (!file) usage();
-    const ast = decodeNrb(readFileSync(resolve(file)));
+    const ast = decodeVrb(readFileSync(resolve(file)));
     console.log(JSON.stringify(ast, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2));
     return;
   }
@@ -352,8 +352,8 @@ async function main(argv: string[]): Promise<void> {
     const file = argv[1];
     if (!file) usage();
     const compiled = compileSource(read(file));
-    if (!compiled.nrb) process.exit(1);
-    console.log(hexDump(compiled.nrb));
+    if (!compiled.vrb) process.exit(1);
+    console.log(hexDump(compiled.vrb));
     return;
   }
 
@@ -368,7 +368,7 @@ async function main(argv: string[]): Promise<void> {
     if (!code) usage();
     const info = explainDiagnostic(code);
     if (!info) {
-      console.error("Unknown diagnostic code: " + code + ". Run 'nori explain --list' to see valid codes.");
+      console.error("Unknown diagnostic code: " + code + ". Run 'verlo explain --list' to see valid codes.");
       process.exit(1);
     }
     console.log(json ? JSON.stringify(info, null, 2) : formatExplanation(info));

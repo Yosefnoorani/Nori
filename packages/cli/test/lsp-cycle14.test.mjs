@@ -30,7 +30,7 @@ function parseFrames(buf) {
   return { messages: out, rest };
 }
 
-test("nori explain handles single code, --list, --json, and unknown code", () => {
+test("verlo explain handles single code, --list, --json, and unknown code", () => {
   const single = spawnSync(process.execPath, [cliBin, "explain", "E213_PHI_PREDS"], { encoding: "utf8" });
   assert.equal(single.status, 0, single.stderr);
   assert.match(single.stdout, /E213_PHI_PREDS/);
@@ -50,7 +50,7 @@ test("nori explain handles single code, --list, --json, and unknown code", () =>
   assert.notEqual(bad.status, 0);
 });
 
-test("nori lsp speaks stdio JSON-RPC for diagnostics, codeAction, formatting, and hover", async () => {
+test("verlo lsp speaks stdio JSON-RPC for diagnostics, codeAction, formatting, and hover", async () => {
   const proc = spawn(process.execPath, [cliBin, "lsp"], { stdio: ["pipe", "pipe", "pipe"] });
   let buffer = Buffer.alloc(0);
   const received = [];
@@ -80,7 +80,7 @@ test("nori lsp speaks stdio JSON-RPC for diagnostics, codeAction, formatting, an
     });
   };
 
-  const uri = "file:///tmp/demo.nori";
+  const uri = "file:///tmp/demo.verlo";
   const broken = [
     "mod demo",
     "@mode(mem=own, fx=pure, conc=simd)",
@@ -103,19 +103,19 @@ test("nori lsp speaks stdio JSON-RPC for diagnostics, codeAction, formatting, an
 
   proc.stdin.write(frame({ id: 1, method: "initialize", params: { processId: process.pid, rootUri: null, capabilities: {} } }));
   const initRes = await waitFor((m) => m.id === 1, "initialize");
-  assert.equal(initRes.result.serverInfo.name, "nori-lsp");
+  assert.equal(initRes.result.serverInfo.name, "verlo-lsp");
   assert.equal(initRes.result.capabilities.hoverProvider, true);
   assert.equal(initRes.result.capabilities.documentFormattingProvider, true);
 
   proc.stdin.write(frame({ method: "initialized", params: {} }));
-  proc.stdin.write(frame({ method: "textDocument/didOpen", params: { textDocument: { uri, languageId: "nori", version: 1, text: broken } } }));
+  proc.stdin.write(frame({ method: "textDocument/didOpen", params: { textDocument: { uri, languageId: "verlo", version: 1, text: broken } } }));
   const diag1 = await waitFor((m) => m.method === "textDocument/publishDiagnostics" && m.params.version === 1, "didOpen diagnostics");
   assert.ok(diag1.params.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"), JSON.stringify(diag1.params.diagnostics));
 
   proc.stdin.write(frame({ id: 2, method: "textDocument/codeAction", params: { textDocument: { uri }, range: { start: { line: 3, character: 0 }, end: { line: 3, character: 20 } }, context: { diagnostics: diag1.params.diagnostics } } }));
   const actionsRes = await waitFor((m) => m.id === 2, "codeAction");
   assert.ok(actionsRes.result.some((a) => a.kind === "quickfix"), JSON.stringify(actionsRes.result));
-  assert.ok(actionsRes.result.some((a) => a.kind === "source.fixAll.nori"), JSON.stringify(actionsRes.result));
+  assert.ok(actionsRes.result.some((a) => a.kind === "source.fixAll.verlo"), JSON.stringify(actionsRes.result));
 
   proc.stdin.write(frame({ id: 3, method: "textDocument/hover", params: { textDocument: { uri }, position: { line: 3, character: 2 } } }));
   const hoverRes = await waitFor((m) => m.id === 3, "hover");

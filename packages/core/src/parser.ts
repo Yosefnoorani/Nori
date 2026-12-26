@@ -73,7 +73,7 @@ class Parser {
         this.diagnostics.push(diag({
           fn: null, instr: null, code: "E100_PARSE",
           message: "parser recovery exceeded the token budget",
-          fix_hint: "Fix the syntax so the file matches the Nori grammar.",
+          fix_hint: "Fix the syntax so the file matches the Verlo grammar.",
           line: this.peek().line, col: this.peek().col,
         }));
         break;
@@ -90,7 +90,7 @@ class Parser {
         const message = err instanceof Error ? err.message : String(err);
         this.diagnostics.push(diag({
           fn: null, instr: null, code: "E100_PARSE", message,
-          fix_hint: "Fix the syntax at this line so it matches the Nori grammar.",
+          fix_hint: "Fix the syntax at this line so it matches the Verlo grammar.",
           line, col,
         }));
         this.sync();
@@ -753,7 +753,7 @@ export function parse(source: string): ParseResult {
       ast: null,
       diagnostics: [diag({
         fn: null, instr: null, code: "E100_PARSE", message,
-        fix_hint: "Fix the syntax so the file matches the Nori grammar.",
+        fix_hint: "Fix the syntax so the file matches the Verlo grammar.",
         line, col,
       })],
     };

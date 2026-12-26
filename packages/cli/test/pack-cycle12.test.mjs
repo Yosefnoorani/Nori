@@ -29,12 +29,12 @@ test("package manifests declare engines, files, exports, and bins", () => {
   }
   const cli = JSON.parse(readFileSync(resolve(root, "packages/cli/package.json"), "utf8"));
   const mcp = JSON.parse(readFileSync(resolve(root, "packages/mcp/package.json"), "utf8"));
-  assert.equal(cli.bin.nori, "./dist/main.js");
-  assert.equal(mcp.bin["nori-mcp"], "./dist/main.js");
+  assert.equal(cli.bin.verlo, "./dist/main.js");
+  assert.equal(mcp.bin["verlo-mcp"], "./dist/main.js");
 });
 
 test("npm pack --dry-run ships dist files without leaking sources or tests", () => {
-  for (const workspace of ["@nori/core", "@nori/cli", "@nori/mcp"]) {
+  for (const workspace of ["@verlo/core", "@verlo/cli", "@verlo/mcp"]) {
     const files = pack(workspace);
     assert.ok(files.includes("package.json"));
     assert.ok(files.some((f) => f.startsWith("dist/")));

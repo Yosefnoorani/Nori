@@ -6,15 +6,15 @@ import { ByteReader, ByteWriter } from "./leb128.js";
 import { bytesToHex, sha256Bytes, sha256Hex } from "./sha256.js";
 import type { FunctionBinaryCache, FunctionCacheEntry } from "./compile-cache.js";
 
-export const NRB_MAGIC = Uint8Array.of(0x00, 0x6e, 0x6f, 0x72, 0x69); // \0nori
-export const NRB_VERSION = 1;
+export const VRB_MAGIC = Uint8Array.of(0x00, 0x76, 0x65, 0x72, 0x6c, 0x6f); // \0verlo
+export const VRB_VERSION = 1;
 
 export interface FunctionHash {
   name: string;
   hash: string;
 }
 
-export interface NrbModule {
+export interface VrbModule {
   bytes: Uint8Array;
   hashes: FunctionHash[];
 }
@@ -40,7 +40,7 @@ function writeType(w: ByteWriter, t: TypeNode): void {
 }
 
 function readType(r: ByteReader, depth = 0): TypeNode {
-  if (depth > 64) throw new Error("nrb: type nesting exceeds 64 levels");
+  if (depth > 64) throw new Error("vrb: type nesting exceeds 64 levels");
   const tag = r.u8();
   const line = r.uleb();
   switch (tag) {
@@ -52,7 +52,7 @@ function readType(r: ByteReader, depth = 0): TypeNode {
     case 6: return { kind: "llmcap", maxCost: r.f64(), timeoutMs: r.uleb(), line };
     case 7: return { kind: "tablecap", table: r.str(), line };
     case 8: return { kind: "domain", line };
-    default: throw new Error(`nrb: unknown type tag ${tag}`);
+    default: throw new Error(`vrb: unknown type tag ${tag}`);
   }
 }
 
@@ -110,13 +110,13 @@ function readOperand(r: ByteReader): Operand {
       try {
         return { kind: "i64", value: BigInt(raw), line };
       } catch {
-        throw new Error("nrb: invalid i64 literal");
+        throw new Error("vrb: invalid i64 literal");
       }
     }
     case 5: return { kind: "bool", value: r.u8() === 1, line };
     case 6: return { kind: "str", value: r.str(), line };
     case 7: return { kind: "ctx_tenant", line };
-    default: throw new Error(`nrb: unknown operand tag ${tag}`);
+    default: throw new Error(`vrb: unknown operand tag ${tag}`);
   }
 }
 
@@ -190,7 +190,7 @@ function readInstr(r: ByteReader): Instr {
       return ins;
     }
     default:
-      throw new Error(`nrb: unknown instr tag ${tag}`);
+      throw new Error(`vrb: unknown instr tag ${tag}`);
   }
 }
 
@@ -264,7 +264,7 @@ export function decodeFunctionPayload(bytes: Uint8Array): FnNode {
     line: r.uleb(),
     source: r.str(),
   };
-  if (r.remaining !== 0) throw new Error("nrb: unexpected trailing bytes in function payload");
+  if (r.remaining !== 0) throw new Error("vrb: unexpected trailing bytes in function payload");
   return fn;
 }
 
@@ -408,10 +408,10 @@ function writeDecl(w: ByteWriter, d: TopLevel, hashes: FunctionHash[], cache?: F
       let payload: Uint8Array;
       let hashBytes: Uint8Array;
       let hashHex: string;
-      if (prev && prev.hash === sourceHash && prev.line === d.line && prev.nrbPayload.length > 0) {
-        payload = prev.nrbPayload;
-        hashBytes = prev.nrbHashBytes;
-        hashHex = prev.nrbHashHex;
+      if (prev && prev.hash === sourceHash && prev.line === d.line && prev.vrbPayload.length > 0) {
+        payload = prev.vrbPayload;
+        hashBytes = prev.vrbHashBytes;
+        hashHex = prev.vrbHashHex;
       } else {
         payload = encodeFunctionPayload(d);
         hashBytes = sha256Bytes(payload);
@@ -427,9 +427,9 @@ function writeDecl(w: ByteWriter, d: TopLevel, hashes: FunctionHash[], cache?: F
           hash: sourceHash,
           line: d.line,
           source: d.source,
-          nrbPayload: payload,
-          nrbHashBytes: hashBytes,
-          nrbHashHex: hashHex,
+          vrbPayload: payload,
+          vrbHashBytes: hashBytes,
+          vrbHashHex: hashHex,
           wasmReady: keepWasm,
           wasmCode: keepWasm ? prev!.wasmCode : null,
           wasmExport: keepWasm ? prev!.wasmExport : null,
@@ -458,11 +458,11 @@ function readDecl(r: ByteReader): TopLevel {
     case 8: {
       const stored = r.bytes(32);
       const len = r.uleb();
-      if (len > r.remaining) throw new Error("nrb: truncated bytes");
+      if (len > r.remaining) throw new Error("vrb: truncated bytes");
       const payload = r.bytes(len);
       const actual = sha256Bytes(payload);
       for (let i = 0; i < 32; i++) {
-        if (stored[i] !== actual[i]) throw new Error("nrb: function content hash mismatch");
+        if (stored[i] !== actual[i]) throw new Error("vrb: function content hash mismatch");
       }
       return decodeFunctionPayload(payload);
     }
@@ -476,14 +476,14 @@ function readDecl(r: ByteReader): TopLevel {
       return { kind: "frame", name, columns, line: r.uleb() };
     }
     case 12: return { kind: "route", name: r.str(), method: r.str(), path: r.str(), handler: r.str(), line: r.uleb() };
-    default: throw new Error(`nrb: unknown decl tag ${tag}`);
+    default: throw new Error(`vrb: unknown decl tag ${tag}`);
   }
 }
 
-export function encodeNrb(mod: ModuleAst, cache?: FunctionBinaryCache): NrbModule {
+export function encodeVrb(mod: ModuleAst, cache?: FunctionBinaryCache): VrbModule {
   const w = new ByteWriter();
-  w.bytes(NRB_MAGIC);
-  w.u8(NRB_VERSION);
+  w.bytes(VRB_MAGIC);
+  w.u8(VRB_VERSION);
   w.str(mod.name);
   w.str(mod.intent ?? "");
   w.str(mod.source);
@@ -505,27 +505,27 @@ export function encodeNrb(mod: ModuleAst, cache?: FunctionBinaryCache): NrbModul
   return { bytes: w.finish(), hashes };
 }
 
-export function decodeNrb(bytes: Uint8Array): ModuleAst {
+export function decodeVrb(bytes: Uint8Array): ModuleAst {
   try {
-    if (!(bytes instanceof Uint8Array)) throw new Error("nrb: expected byte buffer");
+    if (!(bytes instanceof Uint8Array)) throw new Error("vrb: expected byte buffer");
     const r = new ByteReader(bytes);
-    const magic = r.bytes(5);
-    for (let i = 0; i < 5; i++) {
-      if (magic[i] !== NRB_MAGIC[i]) throw new Error("nrb: bad magic (expected \\0nori)");
+    const magic = r.bytes(VRB_MAGIC.length);
+    for (let i = 0; i < VRB_MAGIC.length; i++) {
+      if (magic[i] !== VRB_MAGIC[i]) throw new Error("vrb: bad magic (expected \\0verlo)");
     }
     const version = r.u8();
-    if (version !== NRB_VERSION) throw new Error(`nrb: unsupported version ${version}`);
+    if (version !== VRB_VERSION) throw new Error(`vrb: unsupported version ${version}`);
     const name = r.str();
     const intentRaw = r.str();
     const source = r.str();
     const n = r.count("decl");
     const decls: TopLevel[] = [];
     for (let i = 0; i < n; i++) decls.push(readDecl(r));
-    if (r.remaining !== 0) throw new Error("nrb: unexpected trailing bytes");
+    if (r.remaining !== 0) throw new Error("vrb: unexpected trailing bytes");
     return { kind: "module", name, intent: intentRaw === "" ? null : intentRaw, decls, source };
   } catch (err) {
-    if (err instanceof Error && /^(nrb|uleb128|sleb128):/.test(err.message)) throw err;
-    throw new Error(`nrb: ${err instanceof Error ? err.message : String(err)}`);
+    if (err instanceof Error && /^(vrb|uleb128|sleb128):/.test(err.message)) throw err;
+    throw new Error(`vrb: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 

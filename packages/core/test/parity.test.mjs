@@ -11,7 +11,7 @@ import {
 } from "../dist/index.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const math = readFileSync(resolve(root, "examples/rosetta/01_math_algorithms.nori"), "utf8");
+const math = readFileSync(resolve(root, "examples/rosetta/01_math_algorithms.verlo"), "utf8");
 
 async function both(ast, fn, args) {
   const wasm = await runModule(ast, { fn, args, preferWasm: true });

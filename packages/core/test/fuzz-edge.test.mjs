@@ -7,9 +7,9 @@ import {
   applyFixes,
   checkSource,
   compileSource,
-  decodeNrb,
+  decodeVrb,
   decodeUleb128,
-  encodeNrb,
+  encodeVrb,
   formatSource,
   parse,
   runModule,
@@ -31,8 +31,8 @@ function mulberry32(seed) {
 
 function exampleFiles() {
   return [
-    ...readdirSync(resolve(root, "examples")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples", f)),
-    ...readdirSync(resolve(root, "examples/rosetta")).filter((f) => f.endsWith(".nori")).map((f) => resolve(root, "examples/rosetta", f)),
+    ...readdirSync(resolve(root, "examples")).filter((f) => f.endsWith(".verlo")).map((f) => resolve(root, "examples", f)),
+    ...readdirSync(resolve(root, "examples/rosetta")).filter((f) => f.endsWith(".verlo")).map((f) => resolve(root, "examples/rosetta", f)),
   ].sort();
 }
 
@@ -113,7 +113,7 @@ test("formatter is idempotent and preserves checks across the example corpus", (
 });
 
 test("applyFixes converges on multi-diagnostic modules without corrupting source", () => {
-  const src = readFileSync(resolve(root, "examples/06-break-tenant.nori"), "utf8");
+  const src = readFileSync(resolve(root, "examples/06-break-tenant.verlo"), "utf8");
   let current = src;
   for (let i = 0; i < 4; i++) {
     const fixed = applyFixes(current);
@@ -125,23 +125,23 @@ test("applyFixes converges on multi-diagnostic modules without corrupting source
   assert.ok(checked.diagnostics.every((d) => typeof d.code === "string"));
 });
 
-test("decodeNrb rejects truncated, trailing, overlong, and huge-count binaries", () => {
-  const sample = parse(readFileSync(resolve(root, "examples/01-numeric.nori"), "utf8")).ast;
-  const bytes = encodeNrb(sample).bytes;
+test("decodeVrb rejects truncated, trailing, overlong, and huge-count binaries", () => {
+  const sample = parse(readFileSync(resolve(root, "examples/01-numeric.verlo"), "utf8")).ast;
+  const bytes = encodeVrb(sample).bytes;
   for (let n = 0; n < bytes.length; n++) {
-    assert.throws(() => decodeNrb(bytes.subarray(0, n)), /nrb|uleb128|sleb128|truncated|magic|version/);
+    assert.throws(() => decodeVrb(bytes.subarray(0, n)), /vrb|uleb128|sleb128|truncated|magic|version/);
   }
   const trailing = new Uint8Array(bytes.length + 2);
   trailing.set(bytes);
   trailing[bytes.length] = 0xaa;
-  assert.throws(() => decodeNrb(trailing), /trailing/);
+  assert.throws(() => decodeVrb(trailing), /trailing/);
 
   assert.throws(() => decodeUleb128(Uint8Array.of(0x80, 0x00), 0), /overlong/);
   assert.throws(() => decodeUleb128(Uint8Array.of(0x80, 0x80, 0x80, 0x80, 0x80, 0x00), 0), /overlong|overflow/);
   assert.throws(() => decodeUleb128(Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0x1f), 0), /overflow/);
 
-  const huge = Uint8Array.of(0x00, 0x6e, 0x6f, 0x72, 0x69, 1, 0xff, 0xff, 0xff, 0xff, 0x0f);
-  assert.throws(() => decodeNrb(huge), /truncated|exceeds|nrb|uleb128/);
+  const huge = Uint8Array.of(0x00, 0x76, 0x65, 0x72, 0x6c, 0x6f, 1, 0xff, 0xff, 0xff, 0xff, 0x0f);
+  assert.throws(() => decodeVrb(huge), /truncated|exceeds|vrb|uleb128/);
 
   const rng = mulberry32(0x51f15e);
   const t0 = Date.now();
@@ -153,13 +153,13 @@ test("decodeNrb rejects truncated, trailing, overlong, and huge-count binaries",
       copy[at] ^= 1 << Math.floor(rng() * 8);
     }
     try {
-      decodeNrb(copy);
+      decodeVrb(copy);
     } catch (err) {
       assert.ok(err instanceof Error);
-      assert.match(err.message, /nrb|uleb128|sleb128|truncated|magic|version|hash|trailing|overlong|overflow|invalid/);
+      assert.match(err.message, /vrb|uleb128|sleb128|truncated|magic|version|hash|trailing|overlong|overflow|invalid/);
     }
   }
-  assert.ok(Date.now() - t0 < 2000, "nrb fuzz exceeded 2s");
+  assert.ok(Date.now() - t0 < 2000, "vrb fuzz exceeded 2s");
 });
 
 test("runtime guards stop infinite loops and unbounded recursion", async () => {

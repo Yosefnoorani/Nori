@@ -68,26 +68,26 @@ function parseGbnf(text) {
 function exampleSources() {
   const files = [];
   for (const dir of ["examples", "examples/rosetta"]) {
-    for (const file of readdirSync(resolve(root, dir)).filter((f) => f.endsWith(".nori"))) {
+    for (const file of readdirSync(resolve(root, dir)).filter((f) => f.endsWith(".verlo"))) {
       files.push(resolve(root, dir, file));
     }
   }
   return files.map((path) => readFileSync(path, "utf8"));
 }
 
-test("NORI-SPEC stays at or under 1400 conservative tokens and documents every core diagnostic", () => {
-  const spec = read("spec/NORI-SPEC.md");
+test("VERLO-SPEC stays at or under 1400 conservative tokens and documents every core diagnostic", () => {
+  const spec = read("spec/VERLO-SPEC.md");
   const tokens = conservativeCl100kTokens(spec);
-  assert.ok(tokens <= 1400, `NORI-SPEC.md conservative token count ${tokens} exceeds 1400`);
+  assert.ok(tokens <= 1400, `VERLO-SPEC.md conservative token count ${tokens} exceeds 1400`);
   const codes = emittedDiagnosticCodes();
   assert.ok(codes.length >= 20, `expected the core diagnostic catalog, got ${codes.join(",")}`);
   for (const code of codes) {
-    assert.ok(spec.includes(code), `spec/NORI-SPEC.md does not document ${code}`);
+    assert.ok(spec.includes(code), `spec/VERLO-SPEC.md does not document ${code}`);
   }
 });
 
-test("nori.gbnf is well-formed and covers example keywords, attributes, and opcodes", () => {
-  const gbnf = read("spec/nori.gbnf");
+test("verlo.gbnf is well-formed and covers example keywords, attributes, and opcodes", () => {
+  const gbnf = read("spec/verlo.gbnf");
   parseGbnf(gbnf);
   const sources = exampleSources();
   const corpus = sources.join("\n");
@@ -122,7 +122,7 @@ test("nori.gbnf is well-formed and covers example keywords, attributes, and opco
 });
 
 test("playground public spec copies match spec/ byte-for-byte", () => {
-  for (const file of ["NORI-SPEC.md", "nori.gbnf", "llms.txt"]) {
+  for (const file of ["VERLO-SPEC.md", "verlo.gbnf", "llms.txt"]) {
     const spec = readFileSync(resolve(root, "spec", file));
     const pub = readFileSync(resolve(root, "apps/playground/public", file));
     assert.equal(Buffer.compare(spec, pub), 0, `${file} differs between spec/ and apps/playground/public/`);

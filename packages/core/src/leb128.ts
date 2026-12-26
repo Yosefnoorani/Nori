@@ -1,4 +1,4 @@
-/** Unsigned and signed LEB128 codecs used by the NRB container and the Wasm emitter. */
+/** Unsigned and signed LEB128 codecs used by the VRB container and the Wasm emitter. */
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -162,13 +162,13 @@ export class ByteReader {
   }
 
   u8(): number {
-    if (this.offset >= this.buf.length) throw new Error("nrb: truncated u8");
+    if (this.offset >= this.buf.length) throw new Error("vrb: truncated u8");
     return this.buf[this.offset++]!;
   }
 
   bytes(n: number): Uint8Array {
-    if (!Number.isInteger(n) || n < 0) throw new Error("nrb: invalid byte length");
-    if (this.offset + n > this.buf.length) throw new Error("nrb: truncated bytes");
+    if (!Number.isInteger(n) || n < 0) throw new Error("vrb: invalid byte length");
+    if (this.offset + n > this.buf.length) throw new Error("vrb: truncated bytes");
     const slice = this.buf.subarray(this.offset, this.offset + n);
     this.offset += n;
     return slice;
@@ -198,14 +198,14 @@ export class ByteReader {
 
   str(): string {
     const n = this.uleb();
-    if (n > this.remaining) throw new Error("nrb: truncated bytes");
+    if (n > this.remaining) throw new Error("vrb: truncated bytes");
     return TEXT_DECODER.decode(this.bytes(n));
   }
 
   count(label: string): number {
     const n = this.uleb();
-    if (!Number.isInteger(n) || n < 0) throw new Error(`nrb: invalid ${label} count`);
-    if (n > this.remaining) throw new Error(`nrb: ${label} count exceeds remaining bytes`);
+    if (!Number.isInteger(n) || n < 0) throw new Error(`vrb: invalid ${label} count`);
+    if (n > this.remaining) throw new Error(`vrb: ${label} count exceeds remaining bytes`);
     return n;
   }
 }

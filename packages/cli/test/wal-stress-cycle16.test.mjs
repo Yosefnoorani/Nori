@@ -5,16 +5,16 @@ import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
-import { checkSource, parse, runModule } from "@nori/core";
+import { checkSource, parse, runModule } from "@verlo/core";
 import { SqliteRuntimeHost, startServer } from "../dist/host.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const billingFile = resolve(root, "examples/02-billing.nori");
+const billingFile = resolve(root, "examples/02-billing.verlo");
 
 const STRESS_SRC = readFileSync(billingFile, "utf8");
 
 function tmpDir() {
-  const dir = mkdtempSync(join(tmpdir(), "nori-wal-stress-"));
+  const dir = mkdtempSync(join(tmpdir(), "verlo-wal-stress-"));
   return { dir, dbPath: join(dir, "stress.db") };
 }
 
@@ -59,7 +59,7 @@ test("parallel SqliteRuntimeHost writers under WAL preserve all journal steps an
   }
 });
 
-test("nori serve handles parallel idempotent requests, conflicts, and cross-tenant isolation", async () => {
+test("verlo serve handles parallel idempotent requests, conflicts, and cross-tenant isolation", async () => {
   const { dir, dbPath } = tmpDir();
   const handle = await startServer({ file: billingFile, port: 0, dbPath });
   try {
@@ -68,7 +68,7 @@ test("nori serve handles parallel idempotent requests, conflicts, and cross-tena
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-nori-tenant": tenant,
+          "x-verlo-tenant": tenant,
           "x-idempotency-key": key,
         },
         body: JSON.stringify({ args }),

@@ -195,9 +195,9 @@ export function toSarif(results: SarifInput[]): string {
       {
         tool: {
           driver: {
-            name: "nori",
+            name: "verlo",
             version: "0.1.0",
-            informationUri: "https://nori.local/spec",
+            informationUri: "https://verlo.local/spec",
             rules: [...rules.values()],
           },
         },

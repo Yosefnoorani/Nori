@@ -7,11 +7,11 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
-import { parse, runModule } from "@nori/core";
+import { parse, runModule } from "@verlo/core";
 import { SqliteRuntimeHost, liveHttpTransport, startServer } from "../dist/host.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const billing = resolve(root, "examples/02-billing.nori");
+const billing = resolve(root, "examples/02-billing.verlo");
 const cli = resolve(root, "packages/cli/dist/main.js");
 
 function sleep(ms) {
@@ -19,7 +19,7 @@ function sleep(ms) {
 }
 
 test("SqliteRuntimeHost enables WAL, busy timeout, synchronous NORMAL, and schema version", () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-wal-"));
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-wal-"));
   const dbPath = resolve(dir, "wal.db");
   const store = new SqliteRuntimeHost(dbPath);
   const pragmas = store.pragmas();
@@ -41,7 +41,7 @@ test("SqliteRuntimeHost enables WAL, busy timeout, synchronous NORMAL, and schem
 });
 
 test("concurrent SQLite hosts can read a WAL journal written by another connection", () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-wal-conc-"));
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-wal-conc-"));
   const dbPath = resolve(dir, "conc.db");
   const writer = new SqliteRuntimeHost(dbPath);
   const reader = new SqliteRuntimeHost(dbPath);
@@ -52,8 +52,8 @@ test("concurrent SQLite hosts can read a WAL journal written by another connecti
   reader.close();
 });
 
-test("nori serve rejects idempotency conflicts and short-circuits completed durable runs", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-idem-"));
+test("verlo serve rejects idempotency conflicts and short-circuits completed durable runs", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-idem-"));
   const dbPath = resolve(dir, "idem.db");
   const handle = await startServer({ file: billing, port: 0, dbPath });
   try {
@@ -61,7 +61,7 @@ test("nori serve rejects idempotency conflicts and short-circuits completed dura
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-nori-tenant": "t1",
+        "x-verlo-tenant": "t1",
         "x-idempotency-key": key,
       },
       body: JSON.stringify({ args }),
@@ -96,7 +96,7 @@ test("nori serve rejects idempotency conflicts and short-circuits completed dura
 });
 
 test("completed durable replay returns the cached result after table state changes", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-replay-"));
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-replay-"));
   const dbPath = resolve(dir, "replay.db");
   const ast = parse(readFileSync(billing, "utf8")).ast;
   const store = new SqliteRuntimeHost(dbPath);
@@ -135,9 +135,9 @@ test("completed durable replay returns the cached result after table state chang
   mutated.close();
 });
 
-test("nori serve circuit breaker opens across requests and recovers after cooldown", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-breaker-"));
-  const file = resolve(dir, "net.nori");
+test("verlo serve circuit breaker opens across requests and recovers after cooldown", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-breaker-"));
+  const file = resolve(dir, "net.verlo");
   writeFileSync(file, `mod t
 connector billing_api { domain billing }
 @mode(mem=own, fx=net, conc=async)
@@ -188,8 +188,8 @@ fn post(cap billing: Domain, body: str) -> str {
   }
 });
 
-test("nori serve exposes ready, metrics, request ids, and tenant-scoped journal inspection", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-obs-"));
+test("verlo serve exposes ready, metrics, request ids, and tenant-scoped journal inspection", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-obs-"));
   const handle = await startServer({ file: billing, port: 0, dbPath: resolve(dir, "obs.db") });
   try {
     const ready = await fetch(`http://127.0.0.1:${handle.port}/ready`);
@@ -212,7 +212,7 @@ test("nori serve exposes ready, metrics, request ids, and tenant-scoped journal 
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-nori-tenant": "t1",
+        "x-verlo-tenant": "t1",
         "x-idempotency-key": "journal-1",
         "x-request-id": "charge-1",
       },
@@ -233,7 +233,7 @@ test("nori serve exposes ready, metrics, request ids, and tenant-scoped journal 
     assert.equal(missingTenant.status, 400);
 
     const journal = await fetch(`http://127.0.0.1:${handle.port}/journal/journal-1`, {
-      headers: { "x-nori-tenant": "t1" },
+      headers: { "x-verlo-tenant": "t1" },
     });
     assert.equal(journal.status, 200);
     const journalBody = await journal.json();
@@ -242,7 +242,7 @@ test("nori serve exposes ready, metrics, request ids, and tenant-scoped journal 
     assert.equal(JSON.stringify(journalBody).includes("s3cr3t"), false);
 
     const otherTenant = await fetch(`http://127.0.0.1:${handle.port}/journal/journal-1`, {
-      headers: { "x-nori-tenant": "t2" },
+      headers: { "x-verlo-tenant": "t2" },
     });
     assert.equal(otherTenant.status, 404);
   } finally {
@@ -264,14 +264,14 @@ test("nori serve exposes ready, metrics, request ids, and tenant-scoped journal 
   assert.equal(isolated.status, 1);
 });
 
-test("nori serve close drains in-flight work and rejects later traffic", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-close-"));
+test("verlo serve close drains in-flight work and rejects later traffic", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-close-"));
   const handle = await startServer({ file: billing, port: 0, dbPath: resolve(dir, "close.db") });
   const pending = fetch(`http://127.0.0.1:${handle.port}/fn/charge`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      "x-nori-tenant": "t1",
+      "x-verlo-tenant": "t1",
       "x-idempotency-key": "close-1",
     },
     body: JSON.stringify({ args: ["ch_close", "cust_9", 6] }),
@@ -332,8 +332,8 @@ test("live HTTP transport posts with redirect errors and SSRF allow-list checks"
 });
 
 test("durable journal never stores secret payloads", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-journal-secret-"));
-  const file = resolve(dir, "secret.nori");
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-journal-secret-"));
+  const file = resolve(dir, "secret.verlo");
   writeFileSync(file, `mod secrets
 @mode(mem=own, fx=pure, conc=async)
 @durable
@@ -360,8 +360,8 @@ fn keep(api_key: secret<str>) -> secret<str> {
     await handle.close();
   }
   const raw = new DatabaseSync(resolve(dir, "secret.db"));
-  const journalRows = raw.prepare("SELECT value_json FROM _nori_journal").all();
-  const idemRows = raw.prepare("SELECT result_json FROM _nori_idempotency").all();
+  const journalRows = raw.prepare("SELECT value_json FROM _verlo_journal").all();
+  const idemRows = raw.prepare("SELECT result_json FROM _verlo_idempotency").all();
   const dumped = JSON.stringify({ journalRows, idemRows });
   raw.close();
   assert.equal(dumped.includes("s3cr3t"), false);

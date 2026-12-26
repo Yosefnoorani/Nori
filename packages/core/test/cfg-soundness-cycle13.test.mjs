@@ -8,9 +8,9 @@ import {
   buildCfg,
   checkSource,
   computeDominators,
-  decodeNrb,
+  decodeVrb,
   dominates,
-  encodeNrb,
+  encodeVrb,
   findLoops,
   parse,
   runModule,
@@ -18,7 +18,7 @@ import {
 } from "../dist/index.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const mathSrc = readFileSync(resolve(root, "examples/rosetta/01_math_algorithms.nori"), "utf8");
+const mathSrc = readFileSync(resolve(root, "examples/rosetta/01_math_algorithms.verlo"), "utf8");
 
 test("CFG dominators and natural loop detection work on loops and diamonds", () => {
   const { ast } = parse(mathSrc);
@@ -202,10 +202,10 @@ fn stay(flag: bool) -> i64 {
   assert.equal(constIv.hi, 5);
 });
 
-test("3-way differential parity: interpreter vs Wasm vs NRB round-trip", async () => {
+test("3-way differential parity: interpreter vs Wasm vs VRB round-trip", async () => {
   const { ast } = parse(mathSrc);
-  const nrb = encodeNrb(ast);
-  const roundTripped = decodeNrb(nrb.bytes);
+  const vrb = encodeVrb(ast);
+  const roundTripped = decodeVrb(vrb.bytes);
 
   const cases = [
     ["taxed", [{ t: "f64", v: 100 }, { t: "f64", v: 0.17 }], true],
@@ -222,21 +222,21 @@ test("3-way differential parity: interpreter vs Wasm vs NRB round-trip", async (
   for (const [fn, args, expectWasm] of cases) {
     const interp = await runModule(ast, { fn, args, preferWasm: false });
     const wasm = await runModule(ast, { fn, args, preferWasm: true });
-    const nrbInterp = await runModule(roundTripped, { fn, args, preferWasm: false });
-    const nrbWasm = await runModule(roundTripped, { fn, args, preferWasm: true });
+    const vrbInterp = await runModule(roundTripped, { fn, args, preferWasm: false });
+    const vrbWasm = await runModule(roundTripped, { fn, args, preferWasm: true });
 
     assert.equal(interp.ok, true, `${fn} interp: ${interp.error}`);
     assert.equal(wasm.ok, true, `${fn} wasm: ${wasm.error}`);
-    assert.equal(nrbInterp.ok, true, `${fn} nrbInterp: ${nrbInterp.error}`);
-    assert.equal(nrbWasm.ok, true, `${fn} nrbWasm: ${nrbWasm.error}`);
+    assert.equal(vrbInterp.ok, true, `${fn} vrbInterp: ${vrbInterp.error}`);
+    assert.equal(vrbWasm.ok, true, `${fn} vrbWasm: ${vrbWasm.error}`);
     if (expectWasm) {
       assert.equal(wasm.usedWasm, true, `${fn} should run on Wasm`);
-      assert.equal(nrbWasm.usedWasm, true, `${fn} round-tripped should run on Wasm`);
+      assert.equal(vrbWasm.usedWasm, true, `${fn} round-tripped should run on Wasm`);
     }
 
     assert.deepEqual(wasm.value, interp.value, `${fn} wasm vs interp`);
-    assert.deepEqual(nrbInterp.value, interp.value, `${fn} nrbInterp vs interp`);
-    assert.deepEqual(nrbWasm.value, interp.value, `${fn} nrbWasm vs interp`);
+    assert.deepEqual(vrbInterp.value, interp.value, `${fn} vrbInterp vs interp`);
+    assert.deepEqual(vrbWasm.value, interp.value, `${fn} vrbWasm vs interp`);
   }
 
   // Also test negative i64 + branching + recursion in 3-way differential mode.
@@ -265,7 +265,7 @@ fn sum_rec(n: i64) -> i64 {
 `;
   assert.equal(checkSource(extraSrc).status, "ok");
   const extraAst = parse(extraSrc).ast;
-  const extraNrb = decodeNrb(encodeNrb(extraAst).bytes);
+  const extraVrb = decodeVrb(encodeVrb(extraAst).bytes);
   for (const [fn, args] of [
     ["abs_i64", [{ t: "i64", v: -42n }]],
     ["abs_i64", [{ t: "i64", v: 17n }]],
@@ -273,8 +273,8 @@ fn sum_rec(n: i64) -> i64 {
   ]) {
     const a = await runModule(extraAst, { fn, args, preferWasm: false });
     const b = await runModule(extraAst, { fn, args, preferWasm: true });
-    const c = await runModule(extraNrb, { fn, args, preferWasm: false });
-    const d = await runModule(extraNrb, { fn, args, preferWasm: true });
+    const c = await runModule(extraVrb, { fn, args, preferWasm: false });
+    const d = await runModule(extraVrb, { fn, args, preferWasm: true });
     assert.deepEqual(b.value, a.value, `${fn} b vs a`);
     assert.deepEqual(c.value, a.value, `${fn} c vs a`);
     assert.deepEqual(d.value, a.value, `${fn} d vs a`);

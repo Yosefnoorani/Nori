@@ -1257,7 +1257,7 @@ export function checkSource(source: string): CheckResult {
     return failResult([diag({
       fn: null, instr: null, code: "E100_PARSE",
       message: err instanceof Error ? err.message : String(err),
-      fix_hint: "Fix the syntax so the file matches the Nori grammar.",
+      fix_hint: "Fix the syntax so the file matches the Verlo grammar.",
       line: 1,
     })]);
   }

@@ -2,7 +2,7 @@ import type { FnNode, ModuleAst } from "./ast.js";
 import { parse } from "./parser.js";
 import { verifyModule, checkSource } from "./verifier.js";
 import { attachFixes } from "./fixmeta.js";
-import { decodeNrb, encodeNrb, type FunctionHash } from "./nrb.js";
+import { decodeVrb, encodeVrb, type FunctionHash } from "./vrb.js";
 import { emitWasm, type WasmModule } from "./wasm.js";
 import type { CheckResult } from "./diagnostics.js";
 import type { FunctionBinaryCache, FunctionCacheEntry } from "./compile-cache.js";
@@ -17,7 +17,7 @@ export interface CompileResult {
   ok: boolean;
   check: CheckResult;
   ast: ModuleAst | null;
-  nrb: Uint8Array | null;
+  vrb: Uint8Array | null;
   hashes: FunctionHash[];
   wasm: WasmModule | null;
   reused: string[];
@@ -45,13 +45,13 @@ export function compileSource(source: string, cache?: CompileCache): CompileResu
           instr: null,
           code: "E100_PARSE",
           message: err instanceof Error ? err.message : String(err),
-          fix_hint: "Fix the syntax so the file matches the Nori grammar.",
+          fix_hint: "Fix the syntax so the file matches the Verlo grammar.",
           line: 1,
           col: 1,
         }],
       },
       ast: null,
-      nrb: null,
+      vrb: null,
       hashes: [],
       wasm: null,
       reused: [],
@@ -117,7 +117,7 @@ function compileSourceInner(source: string, cache: CompileCache | undefined, t0:
       ok: false,
       check: { status: "error", diagnostics: parsed.diagnostics },
       ast: parsed.ast,
-      nrb: null,
+      vrb: null,
       hashes: [],
       wasm: null,
       reused: [],
@@ -132,7 +132,7 @@ function compileSourceInner(source: string, cache: CompileCache | undefined, t0:
     for (const [name, entry] of cache.functions) previous.set(name, entry.hash);
   }
 
-  const nrb = encodeNrb(parsed.ast, cache);
+  const vrb = encodeVrb(parsed.ast, cache);
   const wasm = emitWasm(parsed.ast, cache);
   const reused: string[] = [];
   const rebuilt: string[] = [];
@@ -159,8 +159,8 @@ function compileSourceInner(source: string, cache: CompileCache | undefined, t0:
     ok: check.status === "ok",
     check,
     ast: parsed.ast,
-    nrb: nrb.bytes,
-    hashes: nrb.hashes,
+    vrb: vrb.bytes,
+    hashes: vrb.hashes,
     wasm,
     reused,
     rebuilt,
@@ -177,11 +177,11 @@ export function incrementalRecompile(source: string, cache: CompileCache): Compi
   return compileSource(source, cache);
 }
 
-export function roundTripNrb(source: string): { ok: boolean; error?: string } {
+export function roundTripVrb(source: string): { ok: boolean; error?: string } {
   const parsed = parse(source);
   if (!parsed.ast) return { ok: false, error: "parse failed" };
-  const enc = encodeNrb(parsed.ast);
-  const dec = decodeNrb(enc.bytes);
+  const enc = encodeVrb(parsed.ast);
+  const dec = decodeVrb(enc.bytes);
   const a = JSON.stringify(parsed.ast, jsonSafe);
   const b = JSON.stringify(dec, jsonSafe);
   if (a !== b) return { ok: false, error: "round-trip AST mismatch" };
@@ -197,7 +197,7 @@ function nowMs(): number {
   return Date.now();
 }
 
-export { checkSource, decodeNrb, encodeNrb };
+export { checkSource, decodeVrb, encodeVrb };
 export type { FnNode };
 export type { FunctionCacheEntry, FunctionBinaryCache, VerifyFnCacheEntry } from "./compile-cache.js";
 export { moduleInterfaceFingerprint, moduleInterfaceSerial } from "./verifier.js";

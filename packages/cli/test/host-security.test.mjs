@@ -9,7 +9,7 @@ import { connect } from "node:net";
 import { startServer } from "../dist/host.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const billing = resolve(root, "examples/02-billing.nori");
+const billing = resolve(root, "examples/02-billing.verlo");
 const cli = resolve(root, "packages/cli/dist/main.js");
 
 function rawPost(port, path, headerLines, body) {
@@ -39,8 +39,8 @@ function rawPost(port, path, headerLines, body) {
   });
 }
 
-test("nori serve sets defensive headers, validates tenant/idempotency, and isolates tenants", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-host-sec-"));
+test("verlo serve sets defensive headers, validates tenant/idempotency, and isolates tenants", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-host-sec-"));
   const handle = await startServer({ file: billing, port: 0, dbPath: resolve(dir, "sec.db") });
   try {
     const health = await fetch(`http://127.0.0.1:${handle.port}/health`);
@@ -58,7 +58,7 @@ test("nori serve sets defensive headers, validates tenant/idempotency, and isola
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-nori-tenant": "t".repeat(257),
+        "x-verlo-tenant": "t".repeat(257),
       },
       body: JSON.stringify({ args: ["ch_x", "cust_9", 3] }),
     });
@@ -66,7 +66,7 @@ test("nori serve sets defensive headers, validates tenant/idempotency, and isola
 
     const control = await rawPost(handle.port, "/fn/charge", [
       "Content-Type: application/json",
-      "x-nori-tenant: t1\x01admin",
+      "x-verlo-tenant: t1\x01admin",
     ], JSON.stringify({ args: ["ch_x", "cust_9", 3] }));
     assert.equal(control.status, 400);
 
@@ -74,7 +74,7 @@ test("nori serve sets defensive headers, validates tenant/idempotency, and isola
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-nori-tenant": "t1",
+        "x-verlo-tenant": "t1",
         "x-idempotency-key": "k".repeat(257),
       },
       body: JSON.stringify({ args: ["ch_x", "cust_9", 3] }),
@@ -85,7 +85,7 @@ test("nori serve sets defensive headers, validates tenant/idempotency, and isola
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-nori-tenant": tenant,
+        "x-verlo-tenant": tenant,
         "x-idempotency-key": key,
       },
       body: JSON.stringify({ args: [id, "cust_9", 5] }),
@@ -107,9 +107,9 @@ test("nori serve sets defensive headers, validates tenant/idempotency, and isola
   }
 });
 
-test("nori serve redacts secrets in HTTP JSON and refuses unverified modules", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-host-secret-"));
-  const okFile = resolve(dir, "secret.nori");
+test("verlo serve redacts secrets in HTTP JSON and refuses unverified modules", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-host-secret-"));
+  const okFile = resolve(dir, "secret.verlo");
   writeFileSync(okFile, `mod secrets
 @mode(mem=own, fx=pure, conc=async)
 fn keep(api_key: secret<str>) -> secret<str> {
@@ -131,13 +131,13 @@ fn keep(api_key: secret<str>) -> secret<str> {
     await handle.close();
   }
 
-  const badFile = resolve(dir, "leak.nori");
-  writeFileSync(badFile, readFileSync(resolve(root, "examples/05-break-secret.nori"), "utf8"));
+  const badFile = resolve(dir, "leak.verlo");
+  writeFileSync(badFile, readFileSync(resolve(root, "examples/05-break-secret.verlo"), "utf8"));
   await assert.rejects(() => startServer({ file: badFile, port: 0, dbPath: resolve(dir, "bad.db") }), /E420_SECRET_LEAK/);
 });
 
-test("nori run refuses modules with verification errors", () => {
-  const r = spawnSync(process.execPath, [cli, "run", resolve(root, "examples/05-break-secret.nori")], { encoding: "utf8" });
+test("verlo run refuses modules with verification errors", () => {
+  const r = spawnSync(process.execPath, [cli, "run", resolve(root, "examples/05-break-secret.verlo")], { encoding: "utf8" });
   assert.equal(r.status, 1);
   assert.match(r.stderr + r.stdout, /E420_SECRET_LEAK/);
 });

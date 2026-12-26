@@ -1,6 +1,6 @@
 mod math_algorithms
 
-@intent "Classic math and algorithms from C, Rust, and Python, in Nori SSA"
+@intent "Classic math and algorithms from C, Rust, and Python, in Verlo SSA"
 
 @mode(mem=own, fx=pure, conc=simd)
 fn taxed(price: f64, rate: f64) -> f64

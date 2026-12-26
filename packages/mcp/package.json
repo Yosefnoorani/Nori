@@ -1,7 +1,7 @@
 {
-  "name": "@nori/mcp",
+  "name": "@verlo/mcp",
   "version": "0.1.0",
-  "description": "Nori MCP server over stdio",
+  "description": "Verlo MCP server over stdio",
   "license": "MIT",
   "type": "module",
   "main": "./dist/main.js",
@@ -13,7 +13,7 @@
     }
   },
   "bin": {
-    "nori-mcp": "./dist/main.js"
+    "verlo-mcp": "./dist/main.js"
   },
   "files": [
     "dist"
@@ -22,11 +22,34 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@nori/core": "0.1.0"
+    "@verlo/core": "0.1.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.mjs"
-  }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yosefnoorani/Verlo.git",
+    "directory": "packages/mcp"
+  },
+  "homepage": "https://yosefnoorani.github.io/Verlo/",
+  "bugs": {
+    "url": "https://github.com/Yosefnoorani/Verlo/issues"
+  },
+  "keywords": [
+    "verlo",
+    "mcp",
+    "model-context-protocol",
+    "ai-native",
+    "programming-language",
+    "compiler",
+    "llm",
+    "agents"
+  ],
+  "author": "Yosef Noorani"
 }

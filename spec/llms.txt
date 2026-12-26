@@ -1,22 +1,22 @@
-# Nori v0.1
+# Verlo v0.1
 
-> AI-native language: models write flat SSA, Nori verifies capabilities, secrets, tenants, CFG/SSA dominance, contracts, and queries, then emits `.nrb` + Wasm.
+> AI-native language: models write flat SSA, Verlo verifies capabilities, secrets, tenants, CFG/SSA dominance, contracts, and queries, then emits `.vrb` + Wasm.
 
 ## Use
-- Source `.nori`, binary `.nrb` (`\0nori`)
-- CLI: `nori check|fix|fmt|explain|lsp|build|run|serve|journal|sim|view|bench|compat|decode|hex`
-- `nori check --json` or `nori check --format sarif`
-- `nori explain <CODE|--list> [--json]` explains any diagnostic with causes and fix examples
-- `nori lsp` starts the zero-dependency stdio LSP server (diagnostics, quickfix/fixAll, format, hover)
-- `nori fix <file> [--write]`, `nori fmt <file> [--check|--write]`
-- `nori run <file> [--fn name] [--db path] [--tenant id] [--idempotency-key key]`
-- `nori serve <file> [--port 3000] [--db ./nori.db]`, `nori journal list|inspect --db <path>`
-- MCP `nori-mcp`: `nori_spec`, `nori_check`, `nori_fix`, `nori_fmt`, `nori_inspect`, `nori_compile`, `nori_run`, `nori_sim`, `nori_build_and_run`, `nori_simulate`, `nori_human_view`
+- Source `.verlo`, binary `.vrb` (`\0verlo`)
+- CLI: `verlo check|fix|fmt|explain|lsp|build|run|serve|journal|sim|view|bench|compat|decode|hex`
+- `verlo check --json` or `verlo check --format sarif`
+- `verlo explain <CODE|--list> [--json]` explains any diagnostic with causes and fix examples
+- `verlo lsp` starts the zero-dependency stdio LSP server (diagnostics, quickfix/fixAll, format, hover)
+- `verlo fix <file> [--write]`, `verlo fmt <file> [--check|--write]`
+- `verlo run <file> [--fn name] [--db path] [--tenant id] [--idempotency-key key]`
+- `verlo serve <file> [--port 3000] [--db ./verlo.db]`, `verlo journal list|inspect --db <path>`
+- MCP `verlo-mcp`: `verlo_spec`, `verlo_check`, `verlo_fix`, `verlo_fmt`, `verlo_inspect`, `verlo_compile`, `verlo_run`, `verlo_sim`, `verlo_build_and_run`, `verlo_simulate`, `verlo_human_view`
 
 ## Closed loop
-1. `nori_check` the module.
-2. On error, `nori_fix`, inspect `nori explain <code>` if needed, and repair from `diagnostics[].fix_hint`.
-3. `nori_fmt`, then `nori_sim` or `nori_run`.
+1. `verlo_check` the module.
+2. On error, `verlo_fix`, inspect `verlo explain <code>` if needed, and repair from `diagnostics[].fix_hint`.
+3. `verlo_fmt`, then `verlo_sim` or `verlo_run`.
 
 ## Rules models must obey
 - One assignment per `%N`; defs must dominate uses across CFG blocks; every function has `ret`
@@ -32,7 +32,13 @@
 - Diagnostics include `code`, `fix_hint`, `line`, and `col`
 
 ## Spec
-See `NORI-SPEC.md` and `nori.gbnf`.
+See `VERLO-SPEC.md` and `verlo.gbnf`.
 
 ## Rosetta examples
-`examples/rosetta/` maps Python, JavaScript/TypeScript, Rust, Go, C, SQL, and R patterns onto Nori. Each `.nori` file must pass `nori check`. Few-shot translations live in `examples/rosetta/dataset.jsonl`. Diagnostic-repair pairs live in `examples/rosetta/repairs.jsonl` (`id`, `expected_code`, `prompt`, `broken`, `fixed`).
+`examples/rosetta/` maps Python, JavaScript/TypeScript, Rust, Go, C, SQL, and R patterns onto Verlo. Each `.verlo` file must pass `verlo check`. Few-shot translations live in `examples/rosetta/dataset.jsonl`. Diagnostic-repair pairs live in `examples/rosetta/repairs.jsonl` (`id`, `expected_code`, `prompt`, `broken`, `fixed`).
+
+## Links
+- Repository: https://github.com/Yosefnoorani/Verlo
+- Playground: https://yosefnoorani.github.io/Verlo/
+- Spec: https://yosefnoorani.github.io/Verlo/VERLO-SPEC.md
+- Grammar: https://yosefnoorani.github.io/Verlo/verlo.gbnf

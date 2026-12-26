@@ -38,7 +38,7 @@ function addEdge(from: BasicBlock, to: BasicBlock): void {
   if (!to.preds.includes(from.id)) to.preds.push(from.id);
 }
 
-/** Build a basic-block control-flow graph for a Nori function. */
+/** Build a basic-block control-flow graph for a Verlo function. */
 export function buildCfg(fn: FnNode): Cfg {
   const blocks: BasicBlock[] = [];
   const labelToBlock = new Map<string, number>();
@@ -269,7 +269,7 @@ export function verifyCfgAndSsa(
   for (const block of cfg.blocks) {
     if (!domInfo.reachable.has(block.id)) continue;
     const reachablePreds = block.preds.filter((p) => domInfo.reachable.has(p));
-    // Match Nori's convention: entry/forward predecessors precede back-edge predecessors.
+    // Match Verlo's convention: entry/forward predecessors precede back-edge predecessors.
     const backPreds = reachablePreds.filter((p) => dominates(domInfo, block.id, p));
     const fwdPreds = reachablePreds.filter((p) => !dominates(domInfo, block.id, p));
     const orderedPreds = [...fwdPreds, ...backPreds];

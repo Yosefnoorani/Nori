@@ -60,14 +60,14 @@ test("recursive Wasm fib traps on call fuel and cached modules reset after a tra
   assert.equal(again.value.v, 55n);
 
   const inst = await instantiateWasm(compiled.wasm.bytes);
-  const fuel = inst.exports["__nori_fuel"];
-  const depth = inst.exports["__nori_depth"];
+  const fuel = inst.exports["__verlo_fuel"];
+  const depth = inst.exports["__verlo_depth"];
   assert.equal(fuel.value, 100000);
   assert.equal(depth.value, 0);
   try { inst.exports.fib(30n); } catch { /* trap */ }
   const inst2 = await instantiateWasm(compiled.wasm.bytes);
-  assert.equal(inst2.exports["__nori_fuel"].value, 100000);
-  assert.equal(inst2.exports["__nori_depth"].value, 0);
+  assert.equal(inst2.exports["__verlo_fuel"].value, 100000);
+  assert.equal(inst2.exports["__verlo_depth"].value, 0);
   assert.equal(inst2.exports.fib(10n), 55n);
   const taxed = await runModule(compiled.ast, { fn: "taxed", preferWasm: true, args: [{ t: "f64", v: 10 }, { t: "f64", v: 0.2 }] });
   assert.equal(taxed.ok, true, taxed.error);

@@ -18,19 +18,19 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run pack:check
-      - name: nori check examples
+      - name: verlo check examples
         run: |
           set -euo pipefail
           cli="node packages/cli/dist/main.js"
-          for f in examples/01-numeric.nori examples/02-billing.nori examples/03-tenant.nori examples/04-ai-budget.nori examples/rosetta/*.nori; do
+          for f in examples/01-numeric.verlo examples/02-billing.verlo examples/03-tenant.verlo examples/04-ai-budget.verlo examples/rosetta/*.verlo; do
             $cli check "$f"
           done
-          if $cli check examples/05-break-secret.nori; then
-            echo "expected examples/05-break-secret.nori to fail check"
+          if $cli check examples/05-break-secret.verlo; then
+            echo "expected examples/05-break-secret.verlo to fail check"
             exit 1
           fi
-          if $cli check examples/06-break-tenant.nori; then
-            echo "expected examples/06-break-tenant.nori to fail check"
+          if $cli check examples/06-break-tenant.verlo; then
+            echo "expected examples/06-break-tenant.verlo to fail check"
             exit 1
           fi
       - run: npm run bench

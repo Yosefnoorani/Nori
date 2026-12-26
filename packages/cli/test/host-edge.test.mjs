@@ -4,14 +4,14 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse } from "@nori/core";
+import { parse } from "@verlo/core";
 import { SqliteRuntimeHost, startServer } from "../dist/host.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const billing = resolve(root, "examples/02-billing.nori");
+const billing = resolve(root, "examples/02-billing.verlo");
 
-test("nori serve rejects malformed JSON, unknown functions, and oversized bodies", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-host-edge-"));
+test("verlo serve rejects malformed JSON, unknown functions, and oversized bodies", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-host-edge-"));
   const handle = await startServer({ file: billing, port: 0, dbPath: resolve(dir, "edge.db") });
   try {
     const badJson = await fetch(`http://127.0.0.1:${handle.port}/fn/charge`, {
@@ -32,14 +32,14 @@ test("nori serve rejects malformed JSON, unknown functions, and oversized bodies
 
     const badArgs = await fetch(`http://127.0.0.1:${handle.port}/fn/charge`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-nori-tenant": "t1" },
+      headers: { "content-type": "application/json", "x-verlo-tenant": "t1" },
       body: JSON.stringify({ args: ["only-one"] }),
     });
     assert.equal(badArgs.status, 400);
 
     const missing = await fetch(`http://127.0.0.1:${handle.port}/fn/charge`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-nori-tenant": "t1" },
+      headers: { "content-type": "application/json", "x-verlo-tenant": "t1" },
       body: JSON.stringify({}),
     });
     assert.equal(missing.status, 400);
@@ -55,15 +55,15 @@ test("nori serve rejects malformed JSON, unknown functions, and oversized bodies
   }
 });
 
-test("nori serve idempotent replay survives repeats and host restart", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-host-idem-"));
+test("verlo serve idempotent replay survives repeats and host restart", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-host-idem-"));
   const dbPath = resolve(dir, "idem.db");
   const key = "stress-key";
   const post = (port) => fetch(`http://127.0.0.1:${port}/fn/charge`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      "x-nori-tenant": "t1",
+      "x-verlo-tenant": "t1",
       "x-idempotency-key": key,
     },
     body: JSON.stringify({ args: ["ch_stress", "cust_9", 11] }),

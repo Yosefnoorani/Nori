@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline";
 import {
-  NORI_SPEC_SUMMARY,
-  NORI_VERSION,
+  VERLO_SPEC_SUMMARY,
+  VERLO_VERSION,
   applyFixes,
   checkSource,
   compileSource,
@@ -13,7 +13,7 @@ import {
   parse,
   runModule,
   runSim,
-} from "@nori/core";
+} from "@verlo/core";
 
 interface JsonRpc {
   jsonrpc?: string;
@@ -24,13 +24,13 @@ interface JsonRpc {
 
 const TOOLS = [
   {
-    name: "nori_spec",
-    description: "Return the Nori v0.1 language summary and tool contract.",
+    name: "verlo_spec",
+    description: "Return the Verlo v0.1 language summary and tool contract.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
-    name: "nori_check",
-    description: "Parse and verify Nori source. Returns structured JSON diagnostics with fix hints.",
+    name: "verlo_check",
+    description: "Parse and verify Verlo source. Returns structured JSON diagnostics with fix hints.",
     inputSchema: {
       type: "object",
       properties: { source: { type: "string" } },
@@ -38,8 +38,8 @@ const TOOLS = [
     },
   },
   {
-    name: "nori_fix",
-    description: "Apply safe machine-applicable fixes to Nori source.",
+    name: "verlo_fix",
+    description: "Apply safe machine-applicable fixes to Verlo source.",
     inputSchema: {
       type: "object",
       properties: { source: { type: "string" }, index: { type: "number" } },
@@ -47,8 +47,8 @@ const TOOLS = [
     },
   },
   {
-    name: "nori_fmt",
-    description: "Canonically format Nori source.",
+    name: "verlo_fmt",
+    description: "Canonically format Verlo source.",
     inputSchema: {
       type: "object",
       properties: { source: { type: "string" } },
@@ -56,8 +56,8 @@ const TOOLS = [
     },
   },
   {
-    name: "nori_inspect",
-    description: "Compile Nori source and return structured module introspection.",
+    name: "verlo_inspect",
+    description: "Compile Verlo source and return structured module introspection.",
     inputSchema: {
       type: "object",
       properties: { source: { type: "string" } },
@@ -65,8 +65,8 @@ const TOOLS = [
     },
   },
   {
-    name: "nori_compile",
-    description: "Verify, encode .nrb, and emit Wasm for Nori source.",
+    name: "verlo_compile",
+    description: "Verify, encode .vrb, and emit Wasm for Verlo source.",
     inputSchema: {
       type: "object",
       properties: { source: { type: "string" } },
@@ -74,7 +74,7 @@ const TOOLS = [
     },
   },
   {
-    name: "nori_run",
+    name: "verlo_run",
     description: "Verify, compile, and execute the entry function.",
     inputSchema: {
       type: "object",
@@ -83,7 +83,7 @@ const TOOLS = [
     },
   },
   {
-    name: "nori_sim",
+    name: "verlo_sim",
     description: "Run the deterministic fault simulator declared in the module.",
     inputSchema: {
       type: "object",
@@ -92,8 +92,8 @@ const TOOLS = [
     },
   },
   {
-    name: "nori_build_and_run",
-    description: "Verify, encode .nrb, emit Wasm, and execute the entry function.",
+    name: "verlo_build_and_run",
+    description: "Verify, encode .vrb, emit Wasm, and execute the entry function.",
     inputSchema: {
       type: "object",
       properties: { source: { type: "string" }, fn: { type: "string" } },
@@ -101,7 +101,7 @@ const TOOLS = [
     },
   },
   {
-    name: "nori_simulate",
+    name: "verlo_simulate",
     description: "Run the deterministic fault simulator declared in the module.",
     inputSchema: {
       type: "object",
@@ -110,8 +110,8 @@ const TOOLS = [
     },
   },
   {
-    name: "nori_human_view",
-    description: "Decompile Nori to TypeScript-like pseudocode plus a security audit.",
+    name: "verlo_human_view",
+    description: "Decompile Verlo to TypeScript-like pseudocode plus a security audit.",
     inputSchema: {
       type: "object",
       properties: { source: { type: "string" } },
@@ -146,7 +146,7 @@ async function runSource(source: string, fn?: string): Promise<unknown> {
   return {
     check: compiled.check,
     hashes: compiled.hashes,
-    nrbBytes: compiled.nrb?.length ?? 0,
+    vrbBytes: compiled.vrb?.length ?? 0,
     wasmBytes: compiled.wasm?.bytes.length ?? 0,
     wasmExports: compiled.wasm?.exports.map((e) => e.name) ?? [],
     run: {
@@ -161,12 +161,12 @@ async function runSource(source: string, fn?: string): Promise<unknown> {
 }
 
 async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-  if (name === "nori_spec") {
+  if (name === "verlo_spec") {
     return {
-      name: "nori",
-      version: NORI_VERSION,
-      summary: NORI_SPEC_SUMMARY,
-      extensions: { source: ".nori", binary: ".nrb" },
+      name: "verlo",
+      version: VERLO_VERSION,
+      summary: VERLO_SPEC_SUMMARY,
+      extensions: { source: ".verlo", binary: ".vrb" },
       tools: TOOLS.map((t) => t.name),
     };
   }
@@ -175,9 +175,9 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
   if (typeof sourceOrErr !== "string") return sourceOrErr;
   const source = sourceOrErr;
 
-  if (name === "nori_check") return checkSource(source);
+  if (name === "verlo_check") return checkSource(source);
 
-  if (name === "nori_fix") {
+  if (name === "verlo_fix") {
     const options = typeof args.index === "number" ? { index: args.index } : undefined;
     const fixed = applyFixes(source, undefined, options);
     return {
@@ -188,37 +188,37 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
     };
   }
 
-  if (name === "nori_fmt") {
+  if (name === "verlo_fmt") {
     const formatted = formatSource(source);
     return { formatted, changed: formatted !== source };
   }
 
-  if (name === "nori_inspect") return inspectSource(source);
+  if (name === "verlo_inspect") return inspectSource(source);
 
-  if (name === "nori_compile") {
+  if (name === "verlo_compile") {
     const compiled = compileSource(source);
     return {
       ok: compiled.ok,
       check: compiled.check,
       hashes: compiled.hashes,
-      nrbBytes: compiled.nrb?.length ?? 0,
+      vrbBytes: compiled.vrb?.length ?? 0,
       wasmBytes: compiled.wasm?.bytes.length ?? 0,
       wasmExports: compiled.wasm?.exports.map((e) => e.name) ?? [],
     };
   }
 
-  if (name === "nori_run" || name === "nori_build_and_run") {
+  if (name === "verlo_run" || name === "verlo_build_and_run") {
     const fn = typeof args.fn === "string" ? args.fn : undefined;
     return runSource(source, fn);
   }
 
-  if (name === "nori_sim" || name === "nori_simulate") {
+  if (name === "verlo_sim" || name === "verlo_simulate") {
     const parsed = parse(source);
     if (!parsed.ast) return { ok: false, diagnostics: parsed.diagnostics };
     return runSim(parsed.ast, typeof args.sim === "string" ? args.sim : undefined);
   }
 
-  if (name === "nori_human_view") {
+  if (name === "verlo_human_view") {
     const parsed = parse(source);
     if (!parsed.ast) return { ok: false, diagnostics: parsed.diagnostics };
     return humanView(parsed.ast);
@@ -233,7 +233,7 @@ async function handle(msg: JsonRpc): Promise<void> {
     ok(id, {
       protocolVersion: "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "nori-mcp", version: NORI_VERSION },
+      serverInfo: { name: "verlo-mcp", version: VERLO_VERSION },
     });
     return;
   }

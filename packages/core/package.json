@@ -1,7 +1,7 @@
 {
-  "name": "@nori/core",
+  "name": "@verlo/core",
   "version": "0.1.0",
-  "description": "Zero-dependency Nori compiler, verifier, NRB codec, Wasm emitter, simulator, and human view",
+  "description": "Zero-dependency Verlo compiler, verifier, VRB codec, Wasm emitter, simulator, and human view",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
@@ -22,5 +22,30 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.mjs"
-  }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yosefnoorani/Verlo.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://yosefnoorani.github.io/Verlo/",
+  "bugs": {
+    "url": "https://github.com/Yosefnoorani/Verlo/issues"
+  },
+  "keywords": [
+    "verlo",
+    "ai-native",
+    "programming-language",
+    "compiler",
+    "verifier",
+    "ssa",
+    "webassembly",
+    "wasm",
+    "llm",
+    "codegen"
+  ],
+  "author": "Yosef Noorani"
 }

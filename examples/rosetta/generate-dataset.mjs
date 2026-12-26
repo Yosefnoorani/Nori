@@ -33,7 +33,7 @@ const catalog = {
   chunk_xs: { langs: ["Python", "JavaScript"], prompt: "Chunk a slice into windows of size 2." },
   any_positive: { langs: ["Python", "JavaScript", "Rust"], prompt: "Return true if any element is positive." },
   all_positive: { langs: ["Python", "JavaScript", "Rust"], prompt: "Return true if every element is positive." },
-  fold_sum: { langs: ["Rust", "Python"], prompt: "Fold-add a slice, the Nori equivalent of sum/reduce." },
+  fold_sum: { langs: ["Rust", "Python"], prompt: "Fold-add a slice, the Verlo equivalent of sum/reduce." },
   split_csv: { langs: ["JavaScript", "Python"], prompt: "Split a string on commas." },
   join_csv: { langs: ["JavaScript", "Python"], prompt: "Join string parts with commas." },
   trim_s: { langs: ["JavaScript", "Python"], prompt: "Trim whitespace from both ends of a string." },
@@ -92,7 +92,7 @@ const catalog = {
 };
 
 function categoryOf(file) {
-  return file.replace(/\.nori$/, "");
+  return file.replace(/\.verlo$/, "");
 }
 
 function extractFns(source) {
@@ -111,7 +111,7 @@ function extractFns(source) {
 }
 
 const rows = [];
-for (const file of readdirSync(dir).filter((f) => f.endsWith(".nori")).sort()) {
+for (const file of readdirSync(dir).filter((f) => f.endsWith(".verlo")).sort()) {
   const source = readFileSync(resolve(dir, file), "utf8");
   for (const fn of extractFns(source)) {
     const meta = catalog[fn.name];
@@ -122,7 +122,7 @@ for (const file of readdirSync(dir).filter((f) => f.endsWith(".nori")).sort()) {
       function_name: fn.name,
       source_languages: meta.langs,
       prompt: meta.prompt,
-      nori_code: fn.code,
+      verlo_code: fn.code,
     });
   }
 }

@@ -70,7 +70,7 @@ function nestedSecret(t: TypeNode): boolean {
 
 export function humanView(mod: ModuleAst): HumanView {
   const chunks: string[] = [];
-  chunks.push(`// Nori human view — module ${mod.name}`);
+  chunks.push(`// Verlo human view — module ${mod.name}`);
   if (mod.intent) chunks.push(`// intent: ${mod.intent}`);
   chunks.push("");
   for (const d of mod.decls) {

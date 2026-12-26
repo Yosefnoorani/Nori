@@ -20,7 +20,7 @@ const CATALOG: readonly DiagnosticExplanation[] = [
       "Missing brace, parenthesis, or module header.",
       "Invalid literal, attribute, or instruction form."
     ],
-    "fix": "Fix the syntax at the reported line and column; run `nori fmt` once valid.",
+    "fix": "Fix the syntax at the reported line and column; run `verlo fmt` once valid.",
     "example": {
       "broken": "fn add(a: f64 b: f64) -> f64 { ret a }",
       "fixed": "fn add(a: f64, b: f64) -> f64 { ret a }"
@@ -111,7 +111,7 @@ const CATALOG: readonly DiagnosticExplanation[] = [
     "title": "SSA register reassigned",
     "category": "ssa",
     "severity": "error",
-    "summary": "Nori enforces single static assignment: each `%n` register may be defined only once per function.",
+    "summary": "Verlo enforces single static assignment: each `%n` register may be defined only once per function.",
     "causes": [
       "Reusing `%0` on two lines instead of incrementing to `%1`."
     ],
@@ -188,7 +188,7 @@ const CATALOG: readonly DiagnosticExplanation[] = [
     "title": "Missing return instruction",
     "category": "ssa",
     "severity": "error",
-    "summary": "Every Nori function must contain at least one `ret` instruction.",
+    "summary": "Every Verlo function must contain at least one `ret` instruction.",
     "causes": [
       "Incomplete function body or omitted `ret` at the end."
     ],
@@ -357,7 +357,7 @@ const CATALOG: readonly DiagnosticExplanation[] = [
     "title": "Raw SQL string rejected",
     "category": "database",
     "severity": "error",
-    "summary": "Nori forbids raw SQL strings passed to `db.query`; all queries must be structured `query` declarations.",
+    "summary": "Verlo forbids raw SQL strings passed to `db.query`; all queries must be structured `query` declarations.",
     "causes": [
       "Passing a raw SQL string literal directly to `db.query` instead of a declared query name."
     ],

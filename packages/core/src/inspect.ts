@@ -21,13 +21,13 @@ export interface InspectResult {
   functions: InspectFunction[];
   tables: string[];
   connectors: Array<{ name: string; domain: string; allowSecrets: boolean }>;
-  nrbBytes: number;
+  vrbBytes: number;
   hashes: Array<{ name: string; hash: string }>;
   wasmExports: string[];
   diagnostics: unknown[];
 }
 
-function inspectAst(ast: ModuleAst): Omit<InspectResult, "ok" | "nrbBytes" | "hashes" | "wasmExports" | "diagnostics"> {
+function inspectAst(ast: ModuleAst): Omit<InspectResult, "ok" | "vrbBytes" | "hashes" | "wasmExports" | "diagnostics"> {
   const functions: InspectFunction[] = [];
   const tables: string[] = [];
   const connectors: Array<{ name: string; domain: string; allowSecrets: boolean }> = [];
@@ -61,7 +61,7 @@ export function inspectSource(source: string): InspectResult {
       functions: [],
       tables: [],
       connectors: [],
-      nrbBytes: 0,
+      vrbBytes: 0,
       hashes: [],
       wasmExports: [],
       diagnostics: parsed.diagnostics,
@@ -72,7 +72,7 @@ export function inspectSource(source: string): InspectResult {
   return {
     ok: compiled.check.status === "ok",
     ...info,
-    nrbBytes: compiled.nrb?.length ?? 0,
+    vrbBytes: compiled.vrb?.length ?? 0,
     hashes: compiled.hashes,
     wasmExports: compiled.wasm?.exports.map((e) => e.name) ?? [],
     diagnostics: compiled.check.diagnostics,

@@ -783,9 +783,9 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
           hash: sourceHash,
           line: fn.line,
           source: fn.source,
-          nrbPayload: new Uint8Array(),
-          nrbHashBytes: new Uint8Array(),
-          nrbHashHex: "",
+          vrbPayload: new Uint8Array(),
+          vrbHashBytes: new Uint8Array(),
+          vrbHashHex: "",
           wasmReady: true,
           wasmCode: code,
           wasmExport: exp,
@@ -814,9 +814,9 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
         hash: sourceHash,
         line: fn.line,
         source: fn.source,
-        nrbPayload: new Uint8Array(),
-        nrbHashBytes: new Uint8Array(),
-        nrbHashHex: "",
+        vrbPayload: new Uint8Array(),
+        vrbHashBytes: new Uint8Array(),
+        vrbHashHex: "",
         wasmReady: true,
         wasmCode: null,
         wasmExport: null,
@@ -884,14 +884,14 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
     }
     {
       const w = new ByteWriter();
-      w.bytes(nameBytes("__nori_depth"));
+      w.bytes(nameBytes("__verlo_depth"));
       w.u8(0x03);
       w.uleb(0);
       exportItems.push(w.finish());
     }
     {
       const w = new ByteWriter();
-      w.bytes(nameBytes("__nori_fuel"));
+      w.bytes(nameBytes("__verlo_fuel"));
       w.u8(0x03);
       w.uleb(1);
       exportItems.push(w.finish());
@@ -915,11 +915,11 @@ export function emitWasm(mod: ModuleAst, cache?: FunctionBinaryCache): WasmModul
       memExp.u8(0x02);
       memExp.uleb(0);
       const depthExp = new ByteWriter();
-      depthExp.bytes(nameBytes("__nori_depth"));
+      depthExp.bytes(nameBytes("__verlo_depth"));
       depthExp.u8(0x03);
       depthExp.uleb(0);
       const fuelExp = new ByteWriter();
-      fuelExp.bytes(nameBytes("__nori_fuel"));
+      fuelExp.bytes(nameBytes("__verlo_fuel"));
       fuelExp.u8(0x03);
       fuelExp.uleb(1);
       prefixWriter.bytes(section(7, vec([memExp.finish(), depthExp.finish(), fuelExp.finish()])));
@@ -954,8 +954,8 @@ export function getWasmModule(bytes: Uint8Array): WebAssembly.Module {
 }
 
 function resetWasmSandbox(instance: WebAssembly.Instance): void {
-  const depth = instance.exports["__nori_depth"];
-  const fuel = instance.exports["__nori_fuel"];
+  const depth = instance.exports["__verlo_depth"];
+  const fuel = instance.exports["__verlo_fuel"];
   if (depth instanceof WebAssembly.Global) depth.value = 0;
   if (fuel instanceof WebAssembly.Global) fuel.value = WASM_FUEL;
 }

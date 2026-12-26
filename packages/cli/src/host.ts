@@ -23,7 +23,7 @@ import {
   type QueryNode,
   type TableNode,
   type TypeNode,
-} from "@nori/core";
+} from "@verlo/core";
 
 const COMPLETED_STEP = -1;
 const SCHEMA_VERSION = 2;
@@ -52,20 +52,20 @@ function schemaVersion(db: DatabaseSync): number {
 
 function migrateSchema(db: DatabaseSync): void {
   db.exec(`
-    CREATE TABLE IF NOT EXISTS _nori_tables (
+    CREATE TABLE IF NOT EXISTS _verlo_tables (
       table_name TEXT NOT NULL,
       tenant TEXT NOT NULL,
       row_idx INTEGER NOT NULL,
       row_json TEXT NOT NULL,
       PRIMARY KEY (table_name, tenant, row_idx)
     );
-    CREATE TABLE IF NOT EXISTS _nori_journal (
+    CREATE TABLE IF NOT EXISTS _verlo_journal (
       run_key TEXT NOT NULL,
       step_idx INTEGER NOT NULL,
       value_json TEXT NOT NULL,
       PRIMARY KEY (run_key, step_idx)
     );
-    CREATE TABLE IF NOT EXISTS _nori_idempotency (
+    CREATE TABLE IF NOT EXISTS _verlo_idempotency (
       tenant TEXT NOT NULL,
       idem_key TEXT NOT NULL,
       fingerprint TEXT NOT NULL,
@@ -76,7 +76,7 @@ function migrateSchema(db: DatabaseSync): void {
       completed_at INTEGER,
       PRIMARY KEY (tenant, idem_key)
     );
-    CREATE TABLE IF NOT EXISTS _nori_breakers (
+    CREATE TABLE IF NOT EXISTS _verlo_breakers (
       breaker_key TEXT PRIMARY KEY,
       failures INTEGER NOT NULL,
       status TEXT NOT NULL,
@@ -92,7 +92,7 @@ function migrateSchema(db: DatabaseSync): void {
 export class SqliteJournal implements DurableJournal {
   constructor(private readonly db: DatabaseSync) {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS _nori_journal (
+      CREATE TABLE IF NOT EXISTS _verlo_journal (
         run_key TEXT NOT NULL,
         step_idx INTEGER NOT NULL,
         value_json TEXT NOT NULL,
@@ -103,14 +103,14 @@ export class SqliteJournal implements DurableJournal {
 
   getStep(runKey: string, stepIdx: number): RuntimeValue | null {
     const row = this.db.prepare(
-      "SELECT value_json FROM _nori_journal WHERE run_key = ? AND step_idx = ?",
+      "SELECT value_json FROM _verlo_journal WHERE run_key = ? AND step_idx = ?",
     ).get(runKey, stepIdx) as { value_json: string } | undefined;
     return row ? decodeRuntimeValue(row.value_json) : null;
   }
 
   setStep(runKey: string, stepIdx: number, value: RuntimeValue): void {
     this.db.prepare(
-      `INSERT INTO _nori_journal (run_key, step_idx, value_json) VALUES (?, ?, ?)
+      `INSERT INTO _verlo_journal (run_key, step_idx, value_json) VALUES (?, ?, ?)
        ON CONFLICT(run_key, step_idx) DO UPDATE SET value_json = excluded.value_json`,
     ).run(runKey, stepIdx, encodeRuntimeValue(value));
   }
@@ -126,7 +126,7 @@ export class SqliteJournal implements DurableJournal {
   getIdempotency(tenant: string, key: string): IdempotencyRecord | null {
     const row = this.db.prepare(
       `SELECT fingerprint, fn_name, status, result_json, created_at, completed_at
-       FROM _nori_idempotency WHERE tenant = ? AND idem_key = ?`,
+       FROM _verlo_idempotency WHERE tenant = ? AND idem_key = ?`,
     ).get(tenant, key) as {
       fingerprint: string;
       fn_name: string;
@@ -148,7 +148,7 @@ export class SqliteJournal implements DurableJournal {
 
   putIdempotency(tenant: string, key: string, record: IdempotencyRecord): void {
     this.db.prepare(
-      `INSERT INTO _nori_idempotency
+      `INSERT INTO _verlo_idempotency
         (tenant, idem_key, fingerprint, fn_name, status, result_json, created_at, completed_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(tenant, idem_key) DO UPDATE SET
@@ -172,7 +172,7 @@ export class SqliteJournal implements DurableJournal {
 
   listSteps(runKey: string): Array<{ stepIdx: number; value: RuntimeValue }> {
     const rows = this.db.prepare(
-      "SELECT step_idx, value_json FROM _nori_journal WHERE run_key = ? ORDER BY step_idx",
+      "SELECT step_idx, value_json FROM _verlo_journal WHERE run_key = ? ORDER BY step_idx",
     ).all(runKey) as Array<{ step_idx: number; value_json: string }>;
     return rows.map((row) => ({ stepIdx: row.step_idx, value: decodeRuntimeValue(row.value_json) }));
   }
@@ -236,7 +236,7 @@ export class SqliteRuntimeHost {
       if (d.kind === "table") tables[d.name] = [];
     }
     const rows = this.db.prepare(
-      "SELECT table_name, tenant, row_idx, row_json FROM _nori_tables ORDER BY table_name, tenant, row_idx",
+      "SELECT table_name, tenant, row_idx, row_json FROM _verlo_tables ORDER BY table_name, tenant, row_idx",
     ).all() as Array<{ table_name: string; tenant: string; row_idx: number; row_json: string }>;
     for (const row of rows) {
       const decoded = decodeRuntimeValue(row.row_json);
@@ -292,7 +292,7 @@ export class SqliteRuntimeHost {
       const existingByTable = new Map<string, string[]>();
       if (snap) {
         const existingRows = this.db
-          .prepare("SELECT table_name, row_json FROM _nori_tables WHERE tenant = ? ORDER BY table_name, row_idx")
+          .prepare("SELECT table_name, row_json FROM _verlo_tables WHERE tenant = ? ORDER BY table_name, row_idx")
           .all(host.tenant) as Array<{ table_name: string; row_json: string }>;
         for (const r of existingRows) {
           if (!existingByTable.has(r.table_name)) existingByTable.set(r.table_name, []);
@@ -350,9 +350,9 @@ export class SqliteRuntimeHost {
         nextByTable.set(table, merged);
       }
 
-      this.db.prepare("DELETE FROM _nori_tables WHERE tenant = ?").run(host.tenant);
+      this.db.prepare("DELETE FROM _verlo_tables WHERE tenant = ?").run(host.tenant);
       const insert = this.db.prepare(
-        "INSERT INTO _nori_tables (table_name, tenant, row_idx, row_json) VALUES (?, ?, ?, ?)",
+        "INSERT INTO _verlo_tables (table_name, tenant, row_idx, row_json) VALUES (?, ?, ?, ?)",
       );
       for (const [table, rows] of nextByTable) {
         rows.forEach((rowJson, idx) => {
@@ -369,7 +369,7 @@ export class SqliteRuntimeHost {
 
   loadBreakers(registry: CircuitBreakerRegistry): void {
     const rows = this.db.prepare(
-      "SELECT breaker_key, failures, status, opened_at, cooldown_ms FROM _nori_breakers",
+      "SELECT breaker_key, failures, status, opened_at, cooldown_ms FROM _verlo_breakers",
     ).all() as Array<{
       breaker_key: string;
       failures: number;
@@ -394,9 +394,9 @@ export class SqliteRuntimeHost {
   saveBreakers(registry: CircuitBreakerRegistry): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.exec("DELETE FROM _nori_breakers");
+      this.db.exec("DELETE FROM _verlo_breakers");
       const insert = this.db.prepare(
-        "INSERT INTO _nori_breakers (breaker_key, failures, status, opened_at, cooldown_ms) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO _verlo_breakers (breaker_key, failures, status, opened_at, cooldown_ms) VALUES (?, ?, ?, ?, ?)",
       );
       for (const [key, state] of Object.entries(registry.states)) {
         insert.run(key, state.failures, state.status, state.openedAt, state.cooldownMs);
@@ -412,11 +412,11 @@ export class SqliteRuntimeHost {
     const rows = tenant
       ? this.db.prepare(
         `SELECT tenant, idem_key, fn_name, status, created_at, completed_at
-         FROM _nori_idempotency WHERE tenant = ? ORDER BY created_at, idem_key`,
+         FROM _verlo_idempotency WHERE tenant = ? ORDER BY created_at, idem_key`,
       ).all(tenant)
       : this.db.prepare(
         `SELECT tenant, idem_key, fn_name, status, created_at, completed_at
-         FROM _nori_idempotency ORDER BY tenant, created_at, idem_key`,
+         FROM _verlo_idempotency ORDER BY tenant, created_at, idem_key`,
       ).all();
     return (rows as Array<{
       tenant: string;
@@ -716,7 +716,7 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
   const parsed = parse(source);
   if (!parsed.ast) throw new Error(`parse failed for ${file}`);
   const ast = parsed.ast;
-  const dbPath = resolve(options.dbPath ?? "./nori.db");
+  const dbPath = resolve(options.dbPath ?? "./verlo.db");
   const store = new SqliteRuntimeHost(dbPath);
   const bindHost = options.host ?? "127.0.0.1";
   const meta = moduleMeta(ast);
@@ -804,7 +804,7 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
         if (!key || CONTROL_CHARS.test(key) || Buffer.byteLength(key, "utf8") > MAX_HEADER_BYTES) {
           throw new HttpError(400, "journal key is invalid");
         }
-        const tenant = validateHeader("x-nori-tenant", req.headers["x-nori-tenant"], true)!;
+        const tenant = validateHeader("x-verlo-tenant", req.headers["x-verlo-tenant"], true)!;
         const inspected = await withStoreLock(async () => store.inspectJournal(tenant, key));
         if (!inspected) {
           metricStatus = 404;
@@ -859,7 +859,7 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
         }
         const args = (body.args ?? []).map((arg, i) => jsonToRuntime(arg, valueParams[i]?.type ?? { kind: "prim", name: "str", line: 1 }));
         const tenantRequired = fnRequiresTenant(ast, fn);
-        const tenant = validateHeader("x-nori-tenant", req.headers["x-nori-tenant"], tenantRequired) ?? "default";
+        const tenant = validateHeader("x-verlo-tenant", req.headers["x-verlo-tenant"], tenantRequired) ?? "default";
         const idempotencyKey = validateHeader("x-idempotency-key", req.headers["x-idempotency-key"], false);
         const outcome = await withStoreLock(async () => {
           const extras: Partial<HostState> = { breakerRegistry: breakers };

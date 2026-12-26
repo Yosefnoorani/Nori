@@ -5,7 +5,7 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { parse, runModule } from "@nori/core";
+import { parse, runModule } from "@verlo/core";
 import { SqliteRuntimeHost, startServer } from "../dist/host.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -16,38 +16,38 @@ function run(args) {
   return spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" });
 }
 
-test("nori check succeeds on numeric example", () => {
-  const r = run(["check", ex("01-numeric.nori")]);
+test("verlo check succeeds on numeric example", () => {
+  const r = run(["check", ex("01-numeric.verlo")]);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.match(r.stdout, /ok/);
 });
 
-test("nori check --json reports secret leak", () => {
-  const r = run(["check", "--json", ex("05-break-secret.nori")]);
+test("verlo check --json reports secret leak", () => {
+  const r = run(["check", "--json", ex("05-break-secret.verlo")]);
   assert.equal(r.status, 1);
   const body = JSON.parse(r.stdout);
   assert.equal(body.status, "error");
   assert.ok(body.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"));
 });
 
-test("nori check prints rich diagnostics and SARIF", () => {
-  const pretty = run(["check", ex("05-break-secret.nori")]);
+test("verlo check prints rich diagnostics and SARIF", () => {
+  const pretty = run(["check", ex("05-break-secret.verlo")]);
   assert.equal(pretty.status, 1);
-  assert.match(pretty.stdout, /05-break-secret\.nori:\d+:\d+: error\[E420_SECRET_LEAK\]/);
+  assert.match(pretty.stdout, /05-break-secret\.verlo:\d+:\d+: error\[E420_SECRET_LEAK\]/);
   assert.match(pretty.stdout, /\^/);
   assert.match(pretty.stdout, /hint:/);
 
-  const sarif = run(["check", "--format", "sarif", ex("05-break-secret.nori")]);
+  const sarif = run(["check", "--format", "sarif", ex("05-break-secret.verlo")]);
   assert.equal(sarif.status, 1);
   const body = JSON.parse(sarif.stdout);
   assert.equal(body.version, "2.1.0");
   assert.ok(body.runs[0].results.some((r) => r.ruleId === "E420_SECRET_LEAK"));
 });
 
-test("nori fix applies tenant and capability patches", () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-fix-"));
-  const file = resolve(dir, "broken.nori");
-  writeFileSync(file, readFileSync(ex("06-break-tenant.nori"), "utf8"));
+test("verlo fix applies tenant and capability patches", () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-fix-"));
+  const file = resolve(dir, "broken.verlo");
+  writeFileSync(file, readFileSync(ex("06-break-tenant.verlo"), "utf8"));
   const printed = run(["fix", file, "--json"]);
   const body = JSON.parse(printed.stdout);
   assert.ok(body.applied >= 1);
@@ -58,9 +58,9 @@ test("nori fix applies tenant and capability patches", () => {
   assert.ok(writtenBody.after <= writtenBody.before);
 });
 
-test("nori fmt checks and writes canonical source", () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-fmt-"));
-  const file = resolve(dir, "messy.nori");
+test("verlo fmt checks and writes canonical source", () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-fmt-"));
+  const file = resolve(dir, "messy.verlo");
   writeFileSync(file, "mod t\nfn f(x:f64)->f64{ret x}\n");
   const check = run(["fmt", "--check", file]);
   assert.equal(check.status, 1);
@@ -70,11 +70,11 @@ test("nori fmt checks and writes canonical source", () => {
   assert.match(formatted, /fn f\(x: f64\) -> f64/);
   const again = run(["fmt", "--check", file]);
   assert.equal(again.status, 0, again.stderr + again.stdout);
-  const numeric = run(["fmt", "--check", ex("01-numeric.nori")]);
+  const numeric = run(["fmt", "--check", ex("01-numeric.verlo")]);
   assert.equal(numeric.status, 0, numeric.stderr + numeric.stdout);
 });
 
-test("nori --help documents check, fix, and fmt", () => {
+test("verlo --help documents check, fix, and fmt", () => {
   const r = run(["--help"]);
   assert.equal(r.status, 2);
   assert.match(r.stderr, /check <file/);
@@ -84,40 +84,40 @@ test("nori --help documents check, fix, and fmt", () => {
   assert.match(r.stderr, /--write/);
 });
 
-test("nori build writes .nrb and .wasm", () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-"));
-  const out = resolve(dir, "numeric.nrb");
-  const r = run(["build", ex("01-numeric.nori"), "-o", out]);
+test("verlo build writes .vrb and .wasm", () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-"));
+  const out = resolve(dir, "numeric.vrb");
+  const r = run(["build", ex("01-numeric.verlo"), "-o", out]);
   assert.equal(r.status, 0, r.stderr + r.stdout);
-  const nrb = readFileSync(out);
-  assert.deepEqual([...nrb.subarray(0, 5)], [0x00, 0x6e, 0x6f, 0x72, 0x69]);
+  const vrb = readFileSync(out);
+  assert.deepEqual([...vrb.subarray(0, 6)], [0x00, 0x76, 0x65, 0x72, 0x6c, 0x6f]);
   const wasm = readFileSync(resolve(dir, "numeric.wasm"));
   assert.deepEqual([...wasm.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d]);
 });
 
-test("nori run executes wasm taxed", () => {
-  const r = run(["run", ex("01-numeric.nori"), "--fn", "taxed"]);
+test("verlo run executes wasm taxed", () => {
+  const r = run(["run", ex("01-numeric.verlo"), "--fn", "taxed"]);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.match(r.stdout, /2/);
 });
 
-test("nori sim reports zero double charges", () => {
-  const r = run(["sim", ex("02-billing.nori")]);
+test("verlo sim reports zero double charges", () => {
+  const r = run(["sim", ex("02-billing.verlo")]);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   const body = JSON.parse(r.stdout);
   assert.equal(body.doubleCharges, 0);
 });
 
-test("nori view prints human audit", () => {
-  const r = run(["view", ex("02-billing.nori")]);
+test("verlo view prints human audit", () => {
+  const r = run(["view", ex("02-billing.verlo")]);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.match(r.stdout, /Security audit/);
 });
 
 test("SqliteRuntimeHost persists tables and durable journal across reopen", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-db-"));
-  const dbPath = resolve(dir, "nori.db");
-  const src = readFileSync(ex("02-billing.nori"), "utf8");
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-db-"));
+  const dbPath = resolve(dir, "verlo.db");
+  const src = readFileSync(ex("02-billing.verlo"), "utf8");
   const ast = parse(src).ast;
   const first = new SqliteRuntimeHost(dbPath);
   const host = first.hostState(ast, "t1");
@@ -152,10 +152,10 @@ test("SqliteRuntimeHost persists tables and durable journal across reopen", asyn
   second.close();
 });
 
-test("nori serve health, tenant isolation, and idempotent replay", async () => {
-  const dir = mkdtempSync(resolve(tmpdir(), "nori-serve-"));
+test("verlo serve health, tenant isolation, and idempotent replay", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "verlo-serve-"));
   const dbPath = resolve(dir, "serve.db");
-  const handle = await startServer({ file: ex("02-billing.nori"), port: 0, dbPath });
+  const handle = await startServer({ file: ex("02-billing.verlo"), port: 0, dbPath });
   try {
     const health = await fetch(`http://127.0.0.1:${handle.port}/health`);
     assert.equal(health.status, 200);
@@ -169,7 +169,7 @@ test("nori serve health, tenant isolation, and idempotent replay", async () => {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-nori-tenant": tenant,
+        "x-verlo-tenant": tenant,
         "x-idempotency-key": key,
       },
       body: JSON.stringify({ args: [id, "cust_9", 21] }),
@@ -195,7 +195,7 @@ test("nori serve health, tenant isolation, and idempotent replay", async () => {
   }
 
   const store = new SqliteRuntimeHost(dbPath);
-  const ast = parse(readFileSync(ex("02-billing.nori"), "utf8")).ast;
+  const ast = parse(readFileSync(ex("02-billing.verlo"), "utf8")).ast;
   const tables = store.loadTables(ast);
   const rows = tables.charges.filter((r) => r.id.t === "str" && r.id.v === "ch_http");
   assert.equal(rows.length, 2);
