@@ -1,27 +1,72 @@
 ---
-title: "Why I Built Verlo: A 1,319-Token Programming Language That Verifies What the Model Wrote"
+title: "Why I Built Verlo: Catching Tenant Leaks in AI-Written Backend Code at Compile Time"
 published: false
-description: "Inside Verlo v0.1.0 — a flat-SSA language with capabilities, secret taint tracking, deterministic .vrb binaries, real WebAssembly, a 10k-run fault simulator, and a zero-dependency TypeScript core that runs in CLI, MCP, LSP, and the browser."
+description: "An AI agent drops a tenant filter from an invoice query. Verlo is a small open-source language whose compiler rejects that, along with missing capabilities and model calls without budgets."
 tags: ai, compilers, wasm, typescript
 cover_image: https://raw.githubusercontent.com/Yosefnoorani/Verlo/main/assets/social-preview.png
 canonical_url: https://github.com/Yosefnoorani/Verlo
 ---
 
-LLMs already write working code remarkably fast. The hard problem in 2026 isn't *getting* a function out of a model — it's **knowing what that function is allowed to do** before it hits production.
+An AI agent is asked to simplify an invoice lookup in a multi-tenant SaaS app. It removes what looks like a redundant condition:
 
-When an agent emits general-purpose TypeScript or Python, critical engineering invariants get pushed outside the compiler:
+```diff
+ query get_invoice(id: str) -> invoices {
+-  select id, tenant, project, amount, status from invoices where id = $id and tenant = ctx.tenant
++  select id, tenant, project, amount, status from invoices where id = $id
+ }
+```
 
-- Did it log an API key or PII?
-- Did it forget a `tenant = ctx.tenant` predicate?
-- Did it put a database query inside a loop?
-- Did it declare a cost/token cap before calling another model?
-- Does a billing path double-charge when the process crashes mid-flight?
+The query is still syntactically valid and returns the same columns. But any customer who knows an invoice id can now read another customer's invoice. A refactor can just as easily drop the permission a handler needs to read a table, or add a model call with no cost or latency budget.
 
-We usually patch those gaps with longer system prompts, brittle regexes, and exhausted human code reviewers.
+In Verlo, that edited query doesn't compile. This is the real output:
 
-**[Verlo v0.1.0](https://github.com/Yosefnoorani/Verlo)** (MIT) is my open-source experiment in flipping that equation: give the model a small, flat-SSA target language whose compiler *is* the guardrail — and return machine-readable JSON diagnostics so the model can repair itself in one hop.
+```text
+examples/saas-tenant-api/broken/01-cross-tenant-leak.verlo:35:1: error[E430_TENANT_ISOLATION]: tenant-scoped table 'invoices' queried without tenant=ctx.tenant
+   |
+35 | query get_invoice(id: str) -> invoices {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = hint: Add `and tenant = ctx.tenant` to the query where clause.
+```
+
+**[Verlo v0.1.0](https://github.com/Yosefnoorani/Verlo)** (MIT) is a small, open-source language for AI agents writing backend and SaaS code. The model writes flat SSA, the compiler enforces business-level rules before anything runs, and JSON diagnostics tell the model how to repair its mistakes.
+
+![32-second demo: Verlo rejects a missing tenant filter, applies a fix, and accepts the corrected code](https://raw.githubusercontent.com/Yosefnoorani/Verlo/main/assets/verlo-demo.gif)
+
+*The [32-second demo](https://github.com/Yosefnoorani/Verlo/blob/main/assets/verlo-demo.mp4) shows the actual compiler rejecting the missing tenant filter, `verlo fix` restoring it, and the corrected program passing.*
 
 > **Try it right now (no install):** [yosefnoorani.github.io/Verlo](https://yosefnoorani.github.io/Verlo/) — the entire compiler, verifier, Wasm emitter, and 10,000-run fault simulator run live in your browser.
+
+---
+
+## A Multi-Tenant Invoicing API, and Four Ways to Break It
+
+The [`examples/saas-tenant-api/`](https://github.com/Yosefnoorani/Verlo/tree/main/examples/saas-tenant-api) directory contains a small invoicing API. Many customers (tenants) share one database with `projects` and `invoices` tables. Every query on those tables is scoped with `tenant = ctx.tenant`, including both sides of a join. Each database handler must receive a capability such as `cap invoices: Table<invoices>`, and the AI summary endpoint must hold `cap llm: LlmCap<0.02, 3000>`.
+
+The working app compiles, and `verlo serve` serves its declared routes, such as `GET /projects` and `POST /invoices`. Next to it are four broken variants:
+
+| Broken variant | Compiler error |
+|---|---|
+| `get_invoice` loses its tenant filter | `E430_TENANT_ISOLATION` |
+| `list_invoices_handler` loses its table capability in a refactor | `E410_CAPABILITY_DENIED` |
+| AI summary endpoint has a smaller budget than the helper it calls requires | `E410_CAPABILITY_DENIED` |
+| AI summary endpoint calls the model with no budget | `E710_AI_BUDGET_REQUIRED` |
+
+```bash
+git clone https://github.com/Yosefnoorani/Verlo.git
+cd Verlo
+npm install
+npm run build
+
+node packages/cli/dist/main.js check examples/saas-tenant-api/app.verlo
+node packages/cli/dist/main.js check examples/saas-tenant-api/broken/01-cross-tenant-leak.verlo
+node packages/cli/dist/main.js serve examples/saas-tenant-api/app.verlo --port 3000 --db ./saas.db
+```
+
+The [example README](https://github.com/Yosefnoorani/Verlo/blob/main/examples/saas-tenant-api/README.md) includes every diagnostic and an honest comparison with TypeScript + Zod + ESLint. Those tools are a good choice if you're staying in TypeScript, especially with custom lint rules and database controls like Postgres row-level security. By default, though, none of them requires a tenant filter or a budget on a model call.
+
+## How Verlo Relates to Blood
+
+If you've seen [Blood](https://github.com/anomalyco/blood), it's an impressive general-purpose language with memory safety, native compilation, and typed effects. Verlo is narrower and complementary: a small backend/SaaS language whose compiler enforces tenant isolation, per-function capabilities, and budgets on model calls. Use Blood for general-purpose and systems work where native performance and memory safety matter; Verlo focuses on the business rules of agent-written backends. There's a [comparison table in the README](https://github.com/Yosefnoorani/Verlo#how-is-verlo-different-from-blood).
 
 ---
 
@@ -208,12 +253,18 @@ Measured with `npm run bench` on Node 24 (`2026-12-24`):
 
 Notice the honest caveat on `taxed`: for two floating-point ops, crossing the JS/Wasm boundary makes JS faster (0.006 µs vs 0.017 µs). On actual loops like `sum_to(1000)`, Wasm is **18.988×** faster than the interpreter.
 
-Test status across the workspace: **128/128 passed** (`@verlo/core`: 86, `@verlo/cli`: 39, `@verlo/mcp`: 3), clean green GitHub Actions CI on Node 22.
+Test status across the workspace: **144/144 passed** (`@verlo/core`: 86, `@verlo/cli`: 55, `@verlo/mcp`: 3).
 
 ---
 
+## Current Limitations
+
+Verlo v0.1 is an early project. It has no authentication or user roles: the host supplies the tenant, so put a real auth layer in front. The AI budget check verifies that a budget capability exists and is passed correctly; the reference runtime counts cost but doesn't measure real latency. The reference runtime also returns a stub response for model calls and doesn't validate model output against the declared schema fields. Verlo is a separate language, so using these checks means writing a backend service, or its sensitive parts, in Verlo and calling it over HTTP from your existing stack.
+
 ## Try It & Break It
 
+- **Multi-tenant SaaS example:** https://github.com/Yosefnoorani/Verlo/tree/main/examples/saas-tenant-api
+- **32-second demo:** https://github.com/Yosefnoorani/Verlo/blob/main/assets/verlo-demo.mp4
 - **Live Playground:** [https://yosefnoorani.github.io/Verlo/](https://yosefnoorani.github.io/Verlo/)
 - **Source & Release v0.1.0:** [https://github.com/Yosefnoorani/Verlo/releases/tag/v0.1.0](https://github.com/Yosefnoorani/Verlo/releases/tag/v0.1.0)
 - **1,319-Token Spec:** [https://yosefnoorani.github.io/Verlo/VERLO-SPEC.md](https://yosefnoorani.github.io/Verlo/VERLO-SPEC.md)

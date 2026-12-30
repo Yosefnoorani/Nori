@@ -26,6 +26,31 @@ node packages/cli/dist/main.js check examples/saas-tenant-api/broken/01-cross-te
 
 The example README includes the real diagnostics and an honest comparison with TypeScript + Zod + ESLint.
 
+![32-second demo: Verlo rejects a query missing its tenant filter with E430_TENANT_ISOLATION, then accepts the fixed code](assets/verlo-demo.gif)
+
+The [32-second demo video](assets/verlo-demo.mp4) shows the compiler rejecting a missing tenant filter with `E430_TENANT_ISOLATION` and accepting the code after `verlo fix`.
+
+## How is Verlo different from Blood?
+
+[Blood](https://github.com/anomalyco/blood), from Anomaly, is a general-purpose programming language that compiles to native code and WebAssembly. It focuses on performance and memory safety, checks ownership at compile time without a garbage collector or lifetime parameters, and ships fast incremental checks, a broad set of first-party libraries, and a [skill guide for coding agents](https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md).
+
+Verlo is a narrower, complementary language for backend and SaaS code written by AI agents. Its compiler enforces business-level rules by default: tenant isolation (`E430_TENANT_ISOLATION`), explicit capabilities for database access (`E410_CAPABILITY_DENIED`), mandatory budgets on model calls (`E710_AI_BUDGET_REQUIRED`), no secrets in logs (`E420_SECRET_LEAK`), and no database queries inside loops (`E510_DB_N_PLUS_ONE`). Its [spec](spec/VERLO-SPEC.md) is 1,319 tokens, so it fits in the model's context alongside the agent's task.
+
+| | [Blood](https://github.com/anomalyco/blood) | Verlo |
+|---|---|---|
+| **Focus** | General-purpose language for building anything, from native apps to HTTP services; compiles to native code and WebAssembly | Small language for AI agents writing backend/SaaS code; runs in Node and the browser, with WebAssembly for numeric code |
+| **Memory model** | Compile-time ownership checking, no garbage collector, no lifetime parameters | Programs run in a TypeScript runtime in Node or the browser (numeric code can compile to WebAssembly); Verlo does not do compile-time ownership checking |
+| **Effects / capabilities** | Functions declare services with `needs { ... }` and errors with `fails { ... }`; `provide` swaps implementations, for example in tests | Functions receive object capabilities (for example `cap invoices: Table<invoices>`) and declare effects with `@mode(fx=...)` |
+| **Tenant isolation** | No built-in tenant check described in its README or guides. Developers write their own filters; its SQL library offers helpers such as `sql.opt`, designed to make optional filters explicit | Every query on a tenant table, including joins, must be scoped to `ctx.tenant`, otherwise `E430_TENANT_ISOLATION` |
+| **LLM call budgets** | General limits for execution steps and memory (`@budget`), task timeouts (`with_timeout`), and a rate-limiting library; no mandatory budget for model calls described in its README or guides | Every `ai.infer` requires `LlmCap<max_cost, timeout>` (`E710_AI_BUDGET_REQUIRED` if missing), and budgets cannot widen through helper calls |
+| **Maturity / community** | Early pre-alpha, with a self-hosting compiler, many first-party libraries, package manager, language server, editor support, and a large, rapidly growing community (28,397 GitHub stars on 2026-12-30) | Early v0.1 project with a TypeScript core, CLI, MCP server, LSP, and browser playground; much smaller ecosystem and community |
+
+This comparison is based on Blood's README and documentation as of 2026-12-30. Blood is evolving quickly, so check its [repository](https://github.com/anomalyco/blood) for the latest.
+
+**Verlo's current limits:** Verlo has no authentication or user roles; the host supplies the tenant, so put a real auth layer in front of it. The AI budget check verifies that a budget capability exists and is passed correctly; the reference runtime counts cost but does not measure real latency. Verlo is an early project and not a replacement for a general-purpose language. See the [example limitations and the comparison with TypeScript, Zod, and ESLint](examples/saas-tenant-api/README.md#typescript--zod--eslint-vs-verlo).
+
+**Related tools:** If you want to stay in TypeScript, TypeScript + Zod + custom ESLint rules, combined with database controls such as Postgres row-level security, cover many of the same risks in an existing codebase.
+
 ## Quick start
 
 ```bash
@@ -79,7 +104,7 @@ Measured on this machine with `npm run bench` (Node 24, `2026-12-24`):
 
 ## Verification status
 
-- **Tests:** **128/128 passed** (`@verlo/core`: 86, `@verlo/cli`: 39, `@verlo/mcp`: 3)
+- **Tests:** **144/144 passed** (`@verlo/core`: 86, `@verlo/cli`: 55, `@verlo/mcp`: 3)
 - **Diagnostics:** 26 emitted `E100`–`E710` codes with 1:1 coverage across `verifier`/`cfg`/`contracts`, `explain.ts`, `verlo explain`, and `spec/VERLO-SPEC.md`
 - **Rosetta repairs:** 20 verified diagnostic-repair pairs in `examples/rosetta/repairs.jsonl`
 - **CLI commands:** `check`, `fix`, `fmt`, `explain`, `lsp`, `build`, `run`, `serve`, `journal`, `sim`, `view`, `bench`, `compat`, `decode`, `hex`
