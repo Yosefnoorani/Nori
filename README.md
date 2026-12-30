@@ -11,8 +11,20 @@ Verlo is an AI-native programming language. Models write flat SSA; the same zero
 | MCP server `verlo-mcp` | `packages/mcp` |
 | Browser playground | `apps/playground` |
 | Spec (1,319 tokens, &le;1,400 budget), GBNF, `llms.txt` | `spec/` |
-| Examples | `examples/*.verlo` |
+| Examples | `examples/*.verlo`, `examples/saas-tenant-api/` |
 | Cross-language Rosetta library | `examples/rosetta/` |
+
+## See it catch real AI mistakes
+
+[`examples/saas-tenant-api/`](examples/saas-tenant-api/) is a small multi-tenant invoicing API in Verlo, plus copies with realistic AI-generated mistakes. The good version compiles; the compiler rejects a query that lost its `tenant = ctx.tenant` filter (`E430_TENANT_ISOLATION`), a handler that lost its table capability after a refactor (`E410_CAPABILITY_DENIED`), and an `ai.infer` call whose budget is missing or too small (`E710_AI_BUDGET_REQUIRED`, `E410_CAPABILITY_DENIED`).
+
+```bash
+npm install && npm run build
+node packages/cli/dist/main.js check examples/saas-tenant-api/app.verlo
+node packages/cli/dist/main.js check examples/saas-tenant-api/broken/01-cross-tenant-leak.verlo
+```
+
+The example README includes the real diagnostics and an honest comparison with TypeScript + Zod + ESLint.
 
 ## Quick start
 

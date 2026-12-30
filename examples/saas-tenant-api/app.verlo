@@ -1,0 +1,114 @@
+mod saas_tenant_api
+
+@intent "Multi-tenant invoicing API: projects and invoices per tenant, plus a budgeted AI summary"
+
+schema InvoiceSummary {
+  text: str
+}
+
+table projects {
+  id: str pk
+  tenant: str tenant
+  name: str
+}
+
+table invoices {
+  id: str pk
+  tenant: str tenant
+  project: str
+  amount: f64
+  status: str
+}
+
+query list_projects() -> projects {
+  select id, tenant, name from projects where tenant = ctx.tenant order by name asc limit 100
+}
+
+query insert_project(id: str, name: str) -> projects {
+  insert into projects(id, tenant, name) values($id, ctx.tenant, $name)
+}
+
+query list_invoices() -> invoices {
+  select id, tenant, project, amount, status from invoices where tenant = ctx.tenant order by id asc limit 100
+}
+
+query get_invoice(id: str) -> invoices {
+  select id, tenant, project, amount, status from invoices where id = $id and tenant = ctx.tenant
+}
+
+query insert_invoice(id: str, project: str, amount: f64, status: str) -> invoices {
+  insert into invoices(id, tenant, project, amount, status) values($id, ctx.tenant, $project, $amount, $status)
+}
+
+query invoices_with_project() -> invoices {
+  select id, project, amount, status from invoices where tenant = ctx.tenant and projects.tenant = ctx.tenant join projects on project = id
+}
+
+route list_projects_route {
+  method "GET"
+  path "/projects"
+  handler list_projects_handler
+}
+
+route create_invoice_route {
+  method "POST"
+  path "/invoices"
+  handler create_invoice
+}
+
+route summarize_invoice_route {
+  method "POST"
+  path "/invoices/summary"
+  handler summarize_invoice
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn list_projects_handler(cap projects: Table<projects>) -> projects
+{
+  %0 = db.query list_projects
+  ret %0
+}
+
+@mode(mem=own, fx=db_write, conc=async)
+fn create_project(cap projects: Table<projects>, id: str, name: str) -> projects
+{
+  %0 = db.query insert_project id name
+  ret %0
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn list_invoices_handler(cap invoices: Table<invoices>) -> invoices
+{
+  %0 = db.query list_invoices
+  ret %0
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn get_invoice_handler(cap invoices: Table<invoices>, id: str) -> invoices
+{
+  %0 = db.query get_invoice id
+  ret %0
+}
+
+@mode(mem=own, fx=db_write, conc=async)
+@durable
+fn create_invoice(cap invoices: Table<invoices>, id: str, project: str, amount: f64) -> invoices
+  @pre amount > 0.0
+{
+  %0 = db.query insert_invoice id project amount "open"
+  ret %0
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn invoices_by_project(cap invoices: Table<invoices>, cap projects: Table<projects>) -> invoices
+{
+  %0 = db.query invoices_with_project
+  ret %0
+}
+
+@mode(mem=own, fx=net, conc=async)
+fn summarize_invoice(cap llm: LlmCap<0.02, 3000>, prompt: str) -> InvoiceSummary
+{
+  %0 = ai.infer<InvoiceSummary> llm prompt
+  ret %0
+}
