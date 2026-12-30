@@ -5,7 +5,7 @@ All links verified HTTP 200 on 2026-12-26:
 - **Live Playground:** https://yosefnoorani.github.io/Verlo/
 - **Spec (1,319 tokens):** https://yosefnoorani.github.io/Verlo/VERLO-SPEC.md
 - **Release v0.1.0:** https://github.com/Yosefnoorani/Verlo/releases/tag/v0.1.0
-- **Media:** `assets/social-preview.png` (1280×640), `assets/verlo-demo.mp4` (1280×720 H.264, 29.25s), `assets/verlo-demo.gif` (960×540, 1.4 MB)
+- **Media:** `assets/social-preview.png` (1280×640), `assets/verlo-demo.mp4` (1280×720 H.264, 32s), `assets/verlo-demo.gif` (960×540, 3.6 MB)
 
 ---
 
@@ -204,7 +204,7 @@ Happy to answer questions about hand-rolling a Wasm emitter or a zero-dep stdio 
 
 ### 4A. Hebrew (Yosef Noorani)
 
-> מומלץ לצרף את הסרטון `assets/verlo-demo.mp4` (29 שניות) או את התמונה `assets/social-preview.png`.
+> מומלץ לצרף את הסרטון `assets/verlo-demo.mp4` (32 שניות) או את התמונה `assets/social-preview.png`.
 
 כולנו כבר מבינים שמודלים כותבים קוד. השאלה שמעניינת אותי כמנהל פיתוח וארכיטקט היא אחרת:
 **למה אנחנו עדיין מכריחים מודלים לכתוב שפות שתוכננו לאצבעות של בני אדם — ואז בונים שכבות של פרומפטים, לינטרים ו-PR Reviews רק כדי לוודא שהם לא הדליפו סוד ללוג או שכחו פילטר Tenant?**
@@ -237,7 +237,7 @@ https://github.com/Yosefnoorani/Verlo
 
 ### 4B. English (Yosef Noorani)
 
-> Attach `assets/verlo-demo.mp4` (29s) or `assets/social-preview.png`.
+> Attach `assets/verlo-demo.mp4` (32s) or `assets/social-preview.png`.
 
 AI models already write code. The real bottleneck for production engineering teams isn't generation speed — it's **verification**.
 

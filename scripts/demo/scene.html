@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1280px;height:720px;overflow:hidden}
+body{background:#080c11;color:#edf2f7;font-family:Inter,Geist,Arial,sans-serif;position:relative;-webkit-font-smoothing:antialiased}
+#bg{position:absolute;inset:0;background:
+ radial-gradient(ellipse 800px 520px at 12% 0%,rgba(151,190,48,.12),transparent 70%),
+ radial-gradient(ellipse 750px 530px at 100% 100%,rgba(56,150,210,.11),transparent 70%);
+}
+#grid{position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.026) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.026) 1px,transparent 1px);background-size:40px 40px;mask-image:linear-gradient(to bottom,black,transparent 90%)}
+header{position:absolute;left:30px;right:30px;top:22px;height:92px}
+.top{display:flex;align-items:center;justify-content:space-between;height:30px}
+.brand{display:flex;align-items:center;gap:10px;font-size:23px;font-weight:800;letter-spacing:-.5px}
+.logo{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;background:#d6ff4b;color:#0b1010;font-weight:900;font-size:20px;letter-spacing:0}
+.steps{display:flex;gap:9px;align-items:center;font-size:16px;font-weight:550;color:#718091}
+.step{display:flex;align-items:center;gap:7px;padding:3px 11px;border-radius:20px}
+.step .num{font-family:"JetBrains Mono",monospace;font-size:14px}
+.step.active{background:rgba(255,255,255,.08);color:#f1f5f9}
+.step.done{color:#b8c5d1}
+h1{position:absolute;top:39px;left:0;right:0;font-size:40px;line-height:48px;letter-spacing:-1.1px;font-weight:720;white-space:nowrap}
+.red{color:#ff8585}.green{color:#65e6a5}.lime{color:#d6ff4b}
+.panel{position:absolute;top:126px;height:568px;border:1px solid #263342;border-radius:16px;background:#0d131b;overflow:hidden;box-shadow:0 24px 60px rgba(0,0,0,.38)}
+#editor{left:30px;width:640px}
+#side{left:688px;width:562px}
+.bar{height:46px;display:flex;align-items:center;gap:8px;padding:0 17px;border-bottom:1px solid #222e3c;background:#111a24;font-family:"JetBrains Mono",monospace;font-size:16px;color:#b5c2d0}
+.lights{display:flex;gap:7px;margin-right:9px}
+.lights i{width:10px;height:10px;border-radius:50%;background:#394553}
+.lights i:nth-child(1){background:#ef6b65}.lights i:nth-child(2){background:#e5bd59}.lights i:nth-child(3){background:#68c77e}
+.badge{margin-left:auto;font-family:Inter,Arial,sans-serif;font-size:14px;font-weight:650;padding:4px 10px;border-radius:20px;background:#1b2633;color:#a8b7c7;white-space:nowrap}
+#code{padding:15px 0;font-family:"JetBrains Mono",monospace;font-size:20px;line-height:27px;font-variant-ligatures:none;font-weight:450}
+.line{display:flex;height:27px;white-space:pre;align-items:center;padding-right:10px}
+.line .ln{width:43px;flex:0 0 43px;text-align:right;margin-right:16px;color:#536477;font-size:15px;user-select:none}
+.txt{white-space:pre;position:relative}
+.k{color:#c9a7ff}.type{color:#83c5ff}.fn{color:#f0d28a}.op{color:#8da0b3}.var{color:#f5a97f}.ctx{color:#d6ff4b}
+.cursor{display:inline-block;width:2.5px;height:23px;background:#d6ff4b;vertical-align:-4px;margin:0 -2.5px 0 0;position:relative;z-index:2}
+.added{background:rgba(74,222,128,.22);border-radius:4px;color:#8af0b9}
+#prompt{position:absolute;left:28px;right:28px;top:72px;bottom:28px;display:flex;flex-direction:column}
+.eyebrow{font-family:"JetBrains Mono",monospace;font-size:15px;letter-spacing:1.4px;text-transform:uppercase;color:#d6ff4b;font-weight:600;margin-bottom:20px}
+#task{font-size:35px;line-height:1.25;letter-spacing:-.7px;font-weight:600}
+.prompt-note{margin-top:auto;border-top:1px solid #253242;padding-top:22px;color:#a9b8c8;font-size:21px;line-height:1.45}
+.prompt-note b{color:#edf2f7;font-weight:600}
+.progress{height:5px;background:#202c39;border-radius:8px;margin-top:32px;overflow:hidden}
+#progressfill{height:100%;background:#d6ff4b;width:0;border-radius:8px}
+#terminal{position:absolute;inset:46px 0 0;padding:25px 23px;font-family:"JetBrains Mono",monospace;font-variant-ligatures:none}
+.command{font-size:21px;line-height:29px;color:#f1f5f9;white-space:pre;min-height:29px}
+.ps{color:#d6ff4b;margin-right:12px}
+#output{margin-top:23px;font-size:18px;line-height:26px;white-space:pre-wrap;overflow-wrap:anywhere;color:#dce5ee}
+.diag-loc{color:#a9b8c8}.diag-err{color:#ff8585;font-weight:650}
+.diag-line{white-space:pre-wrap;overflow-wrap:anywhere}
+.diag-margin{color:#72849a}
+.caret{color:#ff7777;font-weight:700}
+.hint{color:#d6ff4b}
+#status{position:absolute;left:23px;right:23px;bottom:23px;border-radius:10px;padding:13px 16px;display:flex;align-items:center;justify-content:space-between;font-family:Inter,Arial,sans-serif;font-size:19px;font-weight:650}
+#status .exit{font-family:"JetBrains Mono",monospace;font-size:16px;font-weight:500}
+#closing{position:absolute;inset:0;background:#080c11;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;z-index:10;opacity:0;pointer-events:none}
+#closing:before{content:"";position:absolute;inset:0;background:radial-gradient(ellipse 800px 500px at 50% 35%,rgba(190,240,70,.13),transparent 70%)}
+.close-inner{position:relative;display:flex;flex-direction:column;align-items:center}
+.close-logo{width:100px;height:100px;border-radius:26px;background:#d6ff4b;color:#0b1010;display:flex;align-items:center;justify-content:center;font-size:70px;font-weight:900;margin-bottom:36px;box-shadow:0 0 90px rgba(214,255,75,.18)}
+#closing h2{font-size:57px;line-height:1.18;word-spacing:.08em;letter-spacing:-1px;font-weight:760;max-width:1120px}
+#closing h2 span:first-child{color:#d6ff4b}
+.close-url{margin-top:43px;padding:16px 28px;border:1px solid #344252;border-radius:13px;background:#101922;font-family:"JetBrains Mono",monospace;font-size:27px;color:#edf2f7}
+.close-sub{margin-top:22px;color:#91a1b3;font-size:19px}
+#progress{position:absolute;left:0;bottom:0;height:4px;background:#d6ff4b;z-index:20}
+
+/* Full-width editor with an expanding terminal below it. */
+header{top:14px}
+.top{height:28px}
+h1{top:35px;font-size:39px;line-height:47px}
+#editor{left:30px;top:106px;width:1220px;height:596px}
+.bar{height:41px}
+#viewport{position:absolute;left:0;right:0;top:41px;bottom:0;overflow:hidden}
+#code{padding:10px 0;font-size:23px;line-height:29px;position:absolute;left:0;right:0;top:0}
+.line,.line{height:29px}
+.line .ln{width:44px;flex-basis:44px;margin-right:20px;font-size:16px;color:#718296}
+.cursor{height:25px}
+#side{left:30px;top:460px;width:1220px;height:242px;z-index:4;border-radius:0 0 16px 16px;border-top-color:#344454;background:#090f16;box-shadow:0 -12px 30px rgba(0,0,0,.3)}
+#side>.bar{display:none}
+#terminal{position:absolute;inset:0;padding:10px 24px}
+.command{font-size:21px;line-height:32px;min-height:32px}
+#output{margin-top:6px;font-size:20px;line-height:26px}
+#status{top:8px;bottom:auto;right:20px;left:auto;padding:5px 13px;gap:15px;font-size:17px}
+#prompt{position:absolute;z-index:3;left:auto;right:54px;top:177px;bottom:auto;width:555px;padding:25px 28px;border:1px solid #2b3949;border-radius:14px;background:#111b27;box-shadow:0 15px 35px rgba(0,0,0,.24)}
+.eyebrow{font-size:15px;margin-bottom:13px}
+#task{font-size:29px;line-height:1.25}
+.progress{margin-top:20px;height:4px}
+.prompt-note{margin-top:20px;padding-top:17px;font-size:19px}
+#progress{display:none}
+</style>
+</head>
+<body>
+<div id="bg"></div><div id="grid"></div>
+<header>
+ <div class="top">
+  <div class="brand"><span class="logo">V</span>Verlo</div>
+  <div class="steps" id="steps"></div>
+ </div>
+ <h1 id="caption"></h1>
+</header>
+<section class="panel" id="editor">
+ <div class="bar"><div class="lights"><i></i><i></i><i></i></div>invoices.verlo<span class="badge" id="editorBadge">AI writing</span></div>
+ <div id="viewport"><div id="code"></div></div>
+</section>
+<section class="panel" id="side">
+ <div class="bar"><div class="lights"><i></i><i></i><i></i></div><span id="sideTitle">AI assistant</span></div>
+ <div id="terminal">
+   <div class="command" id="command"></div>
+   <div id="output"></div>
+   <div id="status"></div>
+ </div>
+</section>
+<div id="prompt">
+   <div class="eyebrow">Prompt to the AI</div>
+   <div id="task">“Write a function that loads an invoice by its ID.”</div>
+   <div class="progress"><div id="progressfill"></div></div>
+   <div class="prompt-note"><b>Multi-tenant SaaS backend</b><br>Each customer must only see their own invoices.</div>
+ </div>
+ <section id="closing">
+ <div class="close-inner" id="closeInner">
+   <div class="close-logo">V</div>
+   <h2><span>Verlo</span> <span style="display:inline-block;margin:0 .08em;letter-spacing:0;word-spacing:0">—</span> the compiler that<br>checks what the model wrote</h2>
+   <div class="close-url">github.com/Yosefnoorani/Verlo</div>
+   <div class="close-sub">Open source · MIT license</div>
+ </div>
+</section>
+<div id="progress"></div>
+<script>
+const clamp=x=>Math.max(0,Math.min(1,x));
+const ease=x=>{x=clamp(x);return x*x*(3-2*x)};
+const range=(t,a,b)=>clamp((t-a)/(b-a));
+const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+let D;
+const $=id=>document.getElementById(id);
+window.init=data=>{D=data;};
+
+const keywords=new Set(['mod','table','query','select','from','where','and','fn','ret','cap','pk','tenant']);
+const types=new Set(['str','f64','i64','bool','Table','DbRead']);
+function blink(t,active){return active||(t%1.0)<.62;}
+function caret(t,active=false){return '<span class="cursor" style="opacity:'+(blink(t,active)?1:0)+'"></span>';}
+
+const captions=[
+ {a:0,b:10.2,text:'The AI writes a plausible invoice lookup.'},
+ {a:10.2,b:11.9,text:'Then the Verlo compiler checks it.'},
+ {a:11.9,b:18.8,text:'<span class="red">Rejected.</span> The tenant check is missing.'},
+ {a:18.8,b:22.2,text:'Apply the fix: restrict access to the <span class="lime">caller’s tenant</span>.'},
+ {a:22.2,b:24.0,text:'Run the same check again.'},
+ {a:24.0,b:29,text:'<span class="green">Verified.</span> Tenant isolation is enforced.'}
+];
+
+window.seek=t=>{
+ const bad=D.bad.replace(/\n$/,''), good=D.good.replace(/\n$/,'');
+ // Type the actual program. Indentation is inserted with each new line.
+ const typing=range(t,1.25,9.15);
+ let n=typing<=0?0:D.stops[Math.min(D.stops.length-1,Math.floor(typing*D.stops.length))];
+ let code=bad.slice(0,n);
+ let cursorIndex=code.length;
+ let phase='write';
+ let addedStart=-1,addedEnd=-1;
+ if(t>=9.15){code=bad;cursorIndex=-1;}
+ if(t>=19.5){
+   phase='fix';
+   const count=Math.floor(D.insertion.length*range(t,20.0,21.45));
+   code=bad.slice(0,D.insertAt)+D.insertion.slice(0,count)+bad.slice(D.insertAt);
+   cursorIndex=t<22.1?D.insertAt+count:-1;
+   addedStart=D.insertAt;addedEnd=D.insertAt+count;
+ }
+ if(t>=22.2){code=good;cursorIndex=-1;addedStart=D.insertAt;addedEnd=D.insertAt+D.insertion.length;}
+
+ const lines=code.split('\n');
+ let offset=0;
+ let html='';
+ for(let i=0;i<lines.length;i++){
+   const line=lines[i],start=offset,end=offset+line.length;
+     let content='';
+   // Render complete line, inserting markers into text rather than inside HTML tags.
+   content=renderLine(line,i===0?0:start,cursorIndex,addedStart,addedEnd,t);
+   let style='';
+   if(t>=11.9&&t<19.5&&(i+1===D.errorLine)){
+     const a=ease(range(t,11.9,12.3));
+     style='background:rgba(255,90,90,'+(.16*a)+');box-shadow:inset 4px 0 0 rgba(255,110,110,'+a+')';
+   }else if(t>=11.9&&t<19.5&&i+1===D.whereLine){
+     const a=ease(range(t,12.2,12.7));
+     style='background:rgba(255,90,90,'+(.10*a)+');';
+   }else if(t>=19.5&&i+1===D.whereLine){
+     const a=ease(range(t,19.5,19.9));
+     style='background:rgba(74,222,128,'+(.13*a)+');box-shadow:inset 4px 0 0 rgba(74,222,128,'+a+')';
+   }
+   html+='<div class="line" style="'+style+'"><span class="ln">'+(i+1)+'</span><span class="txt">'+content+'</span></div>';
+   offset=end+1;
+ }
+ $('code').innerHTML=html;
+
+ const cap=captions.find(c=>t>=c.a&&t<c.b)||captions[captions.length-1];
+ $('caption').innerHTML=cap.text;
+ const ca=cap.a===0?1:ease(range(t,cap.a,cap.a+.38));
+ $('caption').style.opacity=ca;
+ $('caption').style.transform='translateY('+((1-ca)*12)+'px)';
+
+ const step=t<10.2?0:t<18.8?1:t<22.2?2:3;
+ $('steps').innerHTML=['Generate','Check','Fix','Verify'].map((s,i)=>'<span class="step '+(i===step?'active':i<step?'done':'')+'"><span class="num">0'+(i+1)+'</span>'+s+'</span>').join('');
+
+
+ const badge=$('editorBadge');
+ if(t<9.15){badge.textContent='● AI writing';badge.style.color='#d6ff4b';badge.style.background='#222b20';}
+ else if(t<11.9){badge.textContent='AI generated';badge.style.color='#b8c5d1';badge.style.background='#1b2633';}
+ else if(t<19.5){badge.textContent='1 error';badge.style.color='#ff8585';badge.style.background='#3c2025';}
+ else if(t<24){badge.textContent='Fix applied';badge.style.color='#65e6a5';badge.style.background='#163126';}
+ else {badge.textContent='✓ Verified';badge.style.color='#65e6a5';badge.style.background='#163126';}
+
+ $('progressfill').style.width=(Math.min(1,code.length/bad.length)*100)+'%';
+  const terminalA=ease(range(t,9.60,10.35));
+  $('side').style.display=terminalA<=0?'none':'block';
+  $('side').style.transform='translateY('+((1-terminalA)*242)+'px)';
+  $('side').style.opacity=terminalA;
+  $('viewport').style.bottom=(242*terminalA)+'px';
+  const lineH=29-1.0*terminalA;
+  $('code').style.lineHeight=lineH+'px';
+  document.querySelectorAll('.line').forEach(el=>el.style.height=lineH+'px');
+  const totalLines=D.bad.replace(/\n$/,'').split('\n').length;
+  const viewH=594-41-242*terminalA;
+  const scroll=((D.errorLine-1)*lineH+2)*terminalA;
+  if(terminalA>=1) document.querySelectorAll('.line').forEach((el,i)=>{if(i<D.errorLine-1)el.style.visibility='hidden';});
+  $('code').style.transform='translateY('+(-scroll)+'px)';
+  $('prompt').style.opacity=1-terminalA;
+  $('prompt').style.display=terminalA>=1?'none':'flex';
+  $('terminal').style.display=terminalA<=0?'none':'block';
+  $('terminal').style.opacity=1;
+
+  const second=t>=22.2;
+ const result=second?D.after:D.before;
+ const cmdStart=second?22.35:10.2;
+ const cmdEnd=second?23.65:11.65;
+ const resultStart=second?23.9:11.9;
+ const cmd=D.command;
+ const shown=Math.floor(cmd.length*range(t,cmdStart,cmdEnd));
+ $('command').innerHTML='<span class="ps">$</span>'+esc(cmd.slice(0,shown))+(t<resultStart?caret(t,t>=cmdStart&&t<cmdEnd):'');
+
+ if(t<resultStart){
+   $('output').innerHTML='';
+   $('status').style.display='none';
+ }else{
+   $('status').style.display='flex';
+   const raw=result.output.replace(/\n+$/,'');
+   const outLines=raw.split('\n');
+   $('output').innerHTML=outLines.map((l,i)=>{
+      const a=ease(range(t,resultStart+i*.075,resultStart+.30+i*.075));
+      let cls='';
+      if(second)cls='green';
+      let content;
+      if(!second && i===0){
+        const m=l.match(/^(.*?): (error\[[^\]]+\]:)(.*)$/);
+        content=m?'<span class="diag-loc">'+esc(m[1])+':</span> <span class="diag-err">'+esc(m[2])+'</span>'+esc(m[3]):esc(l);
+      }else if(!second&&l.includes('= hint:'))cls='hint';
+      else if(!second&&/\^/.test(l))cls='caret';
+      else if(!second&&/^\s*\|/.test(l))cls='diag-margin';
+      if(content===undefined)content=esc(l)||' ';
+      return '<div class="diag-line '+cls+'" style="opacity:'+a+';transform:translateY('+((1-a)*7)+'px)">'+content+'</div>';
+   }).join('');
+   $('output').style.fontSize=second?'23px':'20px';
+   $('output').style.lineHeight=second?'32px':'26px';
+   const sa=ease(range(t,resultStart+.45,resultStart+.85));
+   const st=$('status');
+   st.style.opacity=sa;
+   st.style.transform='translateY('+((1-sa)*10)+'px)';
+   st.style.background=second?'rgba(54,190,123,.13)':'rgba(255,90,90,.12)';
+   st.style.border='1px solid '+(second?'rgba(80,220,150,.35)':'rgba(255,110,110,.35)');
+   st.style.color=second?'#75edb0':'#ff9292';
+   st.innerHTML='<span>'+(second?'✓ All checks passed':'✕ Compilation rejected')+'</span><span class="exit">exit '+result.exitCode+'</span>';
+ }
+ $('side').style.borderColor=t>=23.9?'rgba(80,220,150,.65)':t>=11.9&&t<22.2?'rgba(255,110,110,.60)':'#263342';
+
+ const close=ease(range(t,28.5,29.2));
+ $('closing').style.opacity=close;
+ $('closeInner').style.transform='translateY('+((1-close)*24)+'px) scale('+(.97+.03*close)+')';
+ $('progress').style.opacity=1-close;
+};
+function renderLine(line,start,cursorIndex,addedStart,addedEnd,t){
+ // Tokenize the line and split tokens at cursor/edit boundaries.
+ const re=/(@\w+|ctx\.\w+|db\.\w+|\$\w+|%\d+|\b[A-Za-z_]\w*\b|->|[=])/g;
+ const classes=Array(line.length).fill('');
+ let m;
+ while((m=re.exec(line))){
+  const w=m[0];let cls='';
+  if(types.has(w)||w.startsWith('@'))cls='type';
+  else if(w.startsWith('ctx.'))cls='ctx';
+  else if(w.startsWith('$')||w.startsWith('%'))cls='var';
+  else if(keywords.has(w))cls='k';
+  else if(w.startsWith('db.')||line[re.lastIndex]==='(')cls='fn';
+  else if(w==='->'||w==='=')cls='op';
+  for(let j=0;j<w.length;j++)classes[m.index+j]=cls;
+ }
+ let out='',run='',prev=null;
+ const flush=()=>{if(run)out+=prev?'<span class="'+prev+'">'+esc(run)+'</span>':esc(run);run='';};
+ for(let j=0;j<=line.length;j++){
+  const p=start+j;
+  if(p===cursorIndex){flush();out+=caret(t,(t>=1.25&&t<9.15)||(t>=20&&t<21.45));prev=null;}
+  if(j===line.length)break;
+  let cls=classes[j];
+  if(addedStart>=0&&p>=addedStart&&p<addedEnd)cls=(cls+' added').trim();
+  if(cls!==prev){flush();prev=cls;}
+  run+=line[j];
+ }
+ flush();return out;
+}
+</script>
+</body>
+</html>

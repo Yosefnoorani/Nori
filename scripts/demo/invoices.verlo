@@ -1,0 +1,18 @@
+mod invoices
+
+table invoices {
+  id: str pk
+  tenant: str tenant
+  amount: f64
+}
+
+query get_invoice(id: str) -> invoices {
+  select id, amount from invoices
+    where id = $id
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn load_invoice(cap invoices: Table<invoices>, id: str) -> str {
+  %0 = db.query get_invoice id
+  ret id
+}
