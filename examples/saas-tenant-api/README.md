@@ -28,9 +28,9 @@ specific diagnostic, before anything runs.
   `@pre amount > 0.0`.
 - **AI feature**: `summarize_invoice` calls `ai.infer<InvoiceSummary>` and must hold
   `cap llm: LlmCap<0.02, 3000>` (at most 0.02 cost units and 3000 ms).
-- **Routes**: `route` declarations document `GET /projects`, `POST /invoices` and
-  `POST /invoices/summary`. See "What this example does not show" below for how they are
-  served today.
+- **Routes**: `route` declarations map `GET /projects`, `POST /invoices` and
+  `POST /invoices/summary` to their handlers. `verlo serve` serves them alongside
+  `POST /fn/<name>`.
 
 ## Run it from a fresh clone
 
@@ -60,8 +60,11 @@ node packages/cli/dist/main.js view examples/saas-tenant-api/app.verlo
 node packages/cli/dist/main.js serve examples/saas-tenant-api/app.verlo --port 3000 --db ./saas.db
 ```
 
-In another terminal, create data for two tenants. `verlo serve` exposes every function as
-`POST /fn/<name>`, and the tenant comes from the `x-verlo-tenant` header:
+In another terminal, create data for two tenants. `verlo serve` serves the declared
+routes (`GET /projects`, `POST /invoices`, `POST /invoices/summary`) and also exposes
+every function as `POST /fn/<name>`. The tenant comes from the `x-verlo-tenant` header.
+Route arguments can be positional (`{"args":[...]}`, same as `/fn/`) or named after the
+handler parameters:
 
 ```bash
 curl -s -X POST localhost:3000/fn/create_project -H 'content-type: application/json' -H 'x-verlo-tenant: acme' -d '{"args":["p1","Website redesign"]}'
@@ -69,13 +72,34 @@ curl -s -X POST localhost:3000/fn/create_invoice -H 'content-type: application/j
 curl -s -X POST localhost:3000/fn/create_invoice -H 'content-type: application/json' -H 'x-verlo-tenant: acme' -d '{"args":["inv2","p1",450]}'
 curl -s -X POST localhost:3000/fn/create_project -H 'content-type: application/json' -H 'x-verlo-tenant: globex' -d '{"args":["p9","Payroll migration"]}'
 curl -s -X POST localhost:3000/fn/create_invoice -H 'content-type: application/json' -H 'x-verlo-tenant: globex' -d '{"args":["inv9","p9",800]}'
+
+# the same kind of write through the declared route POST /invoices, with named arguments
+curl -s -X POST localhost:3000/invoices -H 'content-type: application/json' -H 'x-verlo-tenant: acme' -d '{"id":"inv4","project":"p1","amount":75}'
 ```
 
-Each tenant only sees its own rows:
+Each tenant only sees its own rows. The declared routes use the same tenant handling:
+
+```text
+$ curl -s localhost:3000/projects -H 'x-verlo-tenant: acme'
+{"ok":true,"value":[{"id":"p1","tenant":"acme","name":"Website redesign"}],"replayed":false,"logs":[],"error":null}
+
+$ curl -s localhost:3000/projects -H 'x-verlo-tenant: globex'
+{"ok":true,"value":[{"id":"p9","tenant":"globex","name":"Payroll migration"}],"replayed":false,"logs":[],"error":null}
+
+# the budgeted AI summary through its declared route
+$ curl -s -X POST localhost:3000/invoices/summary -H 'content-type: application/json' -H 'x-verlo-tenant: acme' -d '{"prompt":"Summarize invoice inv1"}'
+{"ok":true,"value":{"schema":"InvoiceSummary","text":"inferred"},"replayed":false,"logs":[],"error":null}
+
+# unknown route
+$ curl -s localhost:3000/customers -H 'x-verlo-tenant: acme'
+{"ok":false,"error":"not found"}
+```
+
+And through `/fn/`:
 
 ```text
 $ curl -s -X POST localhost:3000/fn/list_invoices_handler -H 'x-verlo-tenant: acme'
-{"ok":true,"value":[{"id":"inv1","tenant":"acme","project":"p1","amount":1200,"status":"open"},{"id":"inv2","tenant":"acme","project":"p1","amount":450,"status":"open"}],"replayed":false,"logs":[],"error":null}
+{"ok":true,"value":[{"id":"inv1","tenant":"acme","project":"p1","amount":1200,"status":"open"},{"id":"inv2","tenant":"acme","project":"p1","amount":450,"status":"open"},{"id":"inv4","tenant":"acme","project":"p1","amount":75,"status":"open"}],"replayed":false,"logs":[],"error":null}
 
 $ curl -s -X POST localhost:3000/fn/list_invoices_handler -H 'x-verlo-tenant: globex'
 {"ok":true,"value":[{"id":"inv9","tenant":"globex","project":"p9","amount":800,"status":"open"}],"replayed":false,"logs":[],"error":null}
@@ -247,9 +271,6 @@ about defaults and typical setups, not about what is theoretically impossible.
   `x-verlo-tenant` header in `verlo serve`, or `--tenant` in `verlo run`. Nothing in v0.1
   verifies that the caller is allowed to act as that tenant. Put a real auth layer in
   front, or treat the server as trusted-network only.
-- **Declared `route`s are not mounted.** `verlo serve` exposes `POST /fn/<name>` for each
-  function; the `method` and `path` in `route` declarations are checked only to make sure
-  the handler exists.
 - **The LLM budget is a capability check, not a static cost analysis.** The compiler
   requires a positive `LlmCap` and checks budgets passed between functions. Actual spend is
   metered at runtime (each `ai.infer` costs 0.001 in the reference runtime, which returns a
@@ -258,10 +279,10 @@ about defaults and typical setups, not about what is theoretically impossible.
 - **Runtime returns one row for plain selects.** A `select` without `join`, `group by` or
   `limit` returns only the first matching row, which is why the list queries here use
   `limit 100`.
-- **`verlo fix` is not reliable on every case here.** It repairs variant 1 correctly. On
-  variant 2 it produces `fn list_invoices_handler(cap invoices: Table<invoices>, )`, which
-  fails to parse, and on variant 4 it adds the `LlmCap` to `list_projects_handler` instead
-  of `summarize_invoice`. Apply the hints by hand.
+- **`verlo fix` does not repair every diagnostic.** It repairs variants 1, 2 and 4
+  automatically. For variant 3 (a budget that is too small) it offers no fix and leaves
+  the file unchanged, because the right budget is a product decision; apply the hint by
+  hand.
 - **Verlo is a separate language.** Using these checks means writing the backend (or the
   sensitive parts of it) in Verlo, not adding a plugin to an existing TypeScript codebase.
 

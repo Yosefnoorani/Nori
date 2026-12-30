@@ -21,6 +21,7 @@ import {
   type ModuleAst,
   type RuntimeValue,
   type QueryNode,
+  type RouteNode,
   type TableNode,
   type TypeNode,
 } from "@verlo/core";
@@ -682,6 +683,66 @@ function send(res: ServerResponse, status: number, body: unknown, requestId: str
   res.end(text);
 }
 
+
+interface CompiledRoute {
+  name: string;
+  method: string;
+  path: string;
+  handler: string;
+  segments: Array<{ literal: string } | { param: string }>;
+}
+
+function normalizePath(path: string): string {
+  let p = path.trim();
+  if (!p.startsWith("/")) p = "/" + p;
+  while (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
+  return p;
+}
+
+/**
+ * Route paths are plain strings. A segment written as `:name` or `{name}` is a path
+ * parameter; every other segment is matched literally.
+ */
+function compileRoutes(mod: ModuleAst): CompiledRoute[] {
+  const routes = mod.decls.filter((d): d is RouteNode => d.kind === "route");
+  return routes.map((r) => ({
+    name: r.name,
+    method: r.method.trim().toUpperCase(),
+    path: r.path,
+    handler: r.handler,
+    segments: normalizePath(r.path).split("/").slice(1).map((seg) => {
+      const colon = /^:([A-Za-z_][A-Za-z0-9_]*)$/.exec(seg);
+      const brace = /^\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(seg);
+      const param = colon?.[1] ?? brace?.[1];
+      return param ? { param } : { literal: seg };
+    }),
+  }));
+}
+
+function matchRoute(route: CompiledRoute, pathname: string): Record<string, string> | null {
+  const parts = normalizePath(pathname).split("/").slice(1);
+  if (route.segments.length === 1 && route.segments[0] && "literal" in route.segments[0] && route.segments[0].literal === "") {
+    return parts.length === 1 && parts[0] === "" ? {} : null;
+  }
+  if (parts.length !== route.segments.length) return null;
+  const params: Record<string, string> = {};
+  for (let i = 0; i < parts.length; i++) {
+    const seg = route.segments[i]!;
+    const part = parts[i]!;
+    if ("literal" in seg) {
+      if (seg.literal !== part) return null;
+    } else {
+      if (part === "") return null;
+      try {
+        params[seg.param] = decodeURIComponent(part);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return params;
+}
+
 function moduleMeta(mod: ModuleAst): { fns: string[]; tables: string[] } {
   return {
     fns: mod.decls.filter((d): d is FnNode => d.kind === "fn").map((f) => f.name),
@@ -720,6 +781,7 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
   const store = new SqliteRuntimeHost(dbPath);
   const bindHost = options.host ?? "127.0.0.1";
   const meta = moduleMeta(ast);
+  const routes = compileRoutes(ast);
   const breakers = new CircuitBreakerRegistry(options.breakerCooldownMs ?? 1000);
   store.loadBreakers(breakers);
   const transport = options.httpTransport ?? (options.liveHttp ? liveHttpTransport : undefined);
@@ -816,17 +878,41 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
         return;
       }
       const fnMatch = /^\/fn\/([A-Za-z0-9_]+)$/.exec(url.pathname);
+      let target: { fnName: string; routeParams: Record<string, string> | null } | null = null;
       if (req.method === "POST" && fnMatch) {
-        const fnName = fnMatch[1]!;
-        metricFn = fnName;
+        target = { fnName: fnMatch[1]!, routeParams: null };
+      } else if (routes.length) {
+        const pathMatches = routes
+          .map((route) => ({ route, params: matchRoute(route, url.pathname) }))
+          .filter((m): m is { route: CompiledRoute; params: Record<string, string> } => m.params !== null);
+        if (pathMatches.length) {
+          const method = (req.method ?? "GET").toUpperCase();
+          const hit = pathMatches.find((m) => m.route.method === method)
+            ?? (method === "HEAD" ? pathMatches.find((m) => m.route.method === "GET") : undefined);
+          if (!hit) {
+            metricFn = `route:${pathMatches[0]!.route.name}`;
+            metricStatus = 405;
+            const allow = [...new Set(pathMatches.map((m) => m.route.method))].join(", ");
+            res.setHeader("allow", allow);
+            send(res, 405, { ok: false, value: null, replayed: false, logs: [], error: `method ${method} not allowed for ${url.pathname}` }, requestId);
+            return;
+          }
+          metricFn = `route:${hit.route.name}`;
+          target = { fnName: hit.route.handler, routeParams: hit.params };
+        }
+      }
+      if (target) {
+        const fnName = target.fnName;
+        const viaRoute = target.routeParams !== null;
+        if (!viaRoute) metricFn = fnName;
         const fn = ast.decls.find((d): d is FnNode => d.kind === "fn" && d.name === fnName);
         if (!fn) {
           metricStatus = 404;
           send(res, 404, { ok: false, value: null, replayed: false, logs: [], error: `unknown function '${fnName}'` }, requestId);
           return;
         }
-        let body: { args?: unknown[] } = {};
-        const raw = await readBody(req);
+        let body: { args?: unknown[]; [key: string]: unknown } = {};
+        const raw = req.method === "GET" || req.method === "HEAD" ? "" : await readBody(req);
         if (raw.trim()) {
           try {
             body = JSON.parse(raw) as { args?: unknown[] };
@@ -847,17 +933,34 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
           send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: "args must be an array" }, requestId);
           return;
         }
-        if (valueParams.length > 0 && body.args === undefined) {
+        let rawArgs: unknown[] | undefined = body.args;
+        if (viaRoute && rawArgs === undefined) {
+          // Declared routes may also take arguments by name: path params (`:id` / `{id}`),
+          // the query string, or top-level JSON body fields named after the parameters.
+          const named = new Map<string, unknown>();
+          for (const [k, v] of url.searchParams) named.set(k, v);
+          for (const [k, v] of Object.entries(body)) named.set(k, v);
+          for (const [k, v] of Object.entries(target.routeParams ?? {})) named.set(k, v);
+          if (valueParams.length > 0 && valueParams.every((p) => named.has(p.name))) {
+            rawArgs = valueParams.map((p) => named.get(p.name));
+          } else if (valueParams.length > 0 && (target.routeParams && Object.keys(target.routeParams).length > 0)) {
+            const missing = valueParams.filter((p) => !named.has(p.name)).map((p) => p.name);
+            metricStatus = 400;
+            send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: `missing argument(s): ${missing.join(", ")}` }, requestId);
+            return;
+          }
+        }
+        if (valueParams.length > 0 && rawArgs === undefined) {
           metricStatus = 400;
           send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: `expected ${valueParams.length} argument(s)` }, requestId);
           return;
         }
-        if (body.args && body.args.length !== valueParams.length) {
+        if (rawArgs && rawArgs.length !== valueParams.length) {
           metricStatus = 400;
           send(res, 400, { ok: false, value: null, replayed: false, logs: [], error: `expected ${valueParams.length} argument(s)` }, requestId);
           return;
         }
-        const args = (body.args ?? []).map((arg, i) => jsonToRuntime(arg, valueParams[i]?.type ?? { kind: "prim", name: "str", line: 1 }));
+        const args = (rawArgs ?? []).map((arg, i) => jsonToRuntime(arg, valueParams[i]?.type ?? { kind: "prim", name: "str", line: 1 }));
         const tenantRequired = fnRequiresTenant(ast, fn);
         const tenant = validateHeader("x-verlo-tenant", req.headers["x-verlo-tenant"], tenantRequired) ?? "default";
         const idempotencyKey = validateHeader("x-idempotency-key", req.headers["x-idempotency-key"], false);
@@ -873,7 +976,7 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
             tenant,
             preferWasm: false,
           };
-          if (body.args) runOpts.args = args;
+          if (rawArgs) runOpts.args = args;
           if (idempotencyKey) runOpts.idempotencyKey = idempotencyKey;
           if (transport) runOpts.httpTransport = transport;
           const result = await runModule(ast, runOpts);

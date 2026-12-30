@@ -37,4 +37,5 @@ Ops: math, `phi`, `call`, `try`, `log`, `net.post`, `db.query`, `db.query_batch`
 Loop: `verlo_check` -> `verlo_fix` -> `verlo_fmt` -> `verlo_sim|verlo_run`.
 CLI: `check|fix|fmt|explain|lsp|build|run|serve|journal|sim|view|bench|compat|decode|hex`.
 MCP: `verlo_check|fix|fmt|inspect|compile|run|sim`.
+Serve: `POST /fn/<name>` calls a function; each declared `route` is served at its method+path (segments `:id`/`{id}` bind path params by name). Tenant: `x-verlo-tenant` header.
 Runtime: SQLite WAL + per-tenant idempotency + redaction. Rosetta: `examples/rosetta/`.

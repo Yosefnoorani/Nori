@@ -42,7 +42,15 @@ export function applyFixes(
     patches.sort((a, b) => b.fix.startLine - a.fix.startLine || b.fix.endLine - a.fix.endLine);
     let next = source;
     for (const p of patches) next = applyPatch(next, p.fix);
-    const rechecked = checkSource(next);
+    let rechecked = checkSource(next);
+    // Never hand back source that no longer parses: if a patch broke the syntax,
+    // drop the fixes and return the original source unchanged.
+    const parsedBefore = !current.some((d) => d.code === "E100_PARSE");
+    if (patches.length && parsedBefore && rechecked.diagnostics.some((d) => d.code === "E100_PARSE")) {
+      next = source;
+      patches.length = 0;
+      rechecked = checkSource(source);
+    }
     return {
       source: next,
       applied: patches.length,
