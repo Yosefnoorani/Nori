@@ -1,0 +1,43 @@
+mod billing_service
+@intent "Multi-tenant invoice reader and AI summarizer"
+
+schema InvoiceSummary {
+  summary: str
+}
+
+table invoices {
+  id: str pk
+  tenant: str tenant
+  amount: f64
+  status: str
+}
+
+query list_invoices() -> invoices {
+  select id, amount, status from invoices where tenant = ctx.tenant
+}
+
+route list_invoices_route {
+  method "GET"
+  path "/invoices"
+  handler list_invoices_handler
+}
+
+route summarize_route {
+  method "POST"
+  path "/invoices/summary"
+  handler summarize_invoice
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn list_invoices_handler(cap invoices: Table<invoices>) -> invoices
+{
+  %0 = db.query list_invoices
+  ret %0
+}
+
+@mode(mem=own, fx=net, conc=async)
+fn summarize_invoice(cap llm: LlmCap<0.02, 3000>, prompt: str) -> InvoiceSummary
+{
+  %0 = ai.infer<InvoiceSummary> llm prompt
+  ret %0
+}

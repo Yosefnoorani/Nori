@@ -38,7 +38,7 @@ test("verlo-mcp lists and calls tools", async () => {
     assert.equal(init.result.serverInfo.name, "verlo-mcp");
     const list = await rpc(proc, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     const names = list.result.tools.map((t) => t.name);
-    for (const name of ["verlo_spec", "verlo_check", "verlo_fix", "verlo_fmt", "verlo_inspect", "verlo_compile", "verlo_run", "verlo_sim", "verlo_build_and_run", "verlo_simulate", "verlo_human_view"]) {
+    for (const name of ["verlo_spec", "verlo_check", "verlo_fix", "verlo_fmt", "verlo_inspect", "verlo_compile", "verlo_run", "verlo_sim", "verlo_build_and_run", "verlo_simulate", "verlo_review", "verlo_human_view"]) {
       assert.ok(names.includes(name), name);
     }
 
@@ -125,6 +125,27 @@ test("verlo-mcp returns structured errors for malformed input", async () => {
     assert.equal(refused.run, null);
     assert.equal(refused.check.status, "error");
     assert.ok(refused.check.diagnostics.some((d) => d.code === "E420_SECRET_LEAK"));
+  } finally {
+    proc.kill();
+  }
+});
+
+test("verlo-mcp verlo_review derives view and diffs against approved", async () => {
+  const proc = start();
+  try {
+    await rpc(proc, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+    const beforeSrc = readFileSync(resolve(root, "examples/approval-view/app.verlo"), "utf8");
+    const afterSrc = readFileSync(resolve(root, "examples/approval-view/app-expanded.verlo"), "utf8");
+
+    const rev1 = toolBody(await rpc(proc, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "verlo_review", arguments: { source: beforeSrc } } }));
+    assert.equal(rev1.ok, true);
+    assert.equal(rev1.view.module, "billing_service");
+    assert.match(rev1.text, /VERLO APPROVAL VIEW/);
+
+    const rev2 = toolBody(await rpc(proc, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "verlo_review", arguments: { source: afterSrc, approved: rev1.view } } }));
+    assert.equal(rev2.ok, false);
+    assert.equal(rev2.diff.exceeds, true);
+    assert.ok(rev2.diagnostics.some((d) => d.code === "E900_EXCEEDS_APPROVED_VIEW"));
   } finally {
     proc.kill();
   }

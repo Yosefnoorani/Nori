@@ -1,0 +1,78 @@
+mod billing_service
+@intent "Multi-tenant invoice reader and AI summarizer"
+
+schema InvoiceSummary {
+  summary: str
+}
+
+table invoices {
+  id: str pk
+  tenant: str tenant
+  amount: f64
+  status: str
+}
+
+table payments {
+  id: str pk
+  tenant: str tenant
+  amount: f64
+}
+
+connector external_api {
+  domain external_api
+}
+
+query list_invoices() -> invoices {
+  select id, amount, status from invoices where tenant = ctx.tenant
+}
+
+query record_payment(id: str, amount: f64) -> payments {
+  insert into payments(id, tenant, amount) values($id, ctx.tenant, $amount)
+}
+
+route list_invoices_route {
+  method "GET"
+  path "/invoices"
+  handler list_invoices_handler
+}
+
+route summarize_route {
+  method "POST"
+  path "/invoices/summary"
+  handler summarize_invoice
+}
+
+route export_route {
+  method "POST"
+  path "/admin/export"
+  handler export_to_external
+}
+
+@mode(mem=own, fx=db_read, conc=async)
+fn list_invoices_handler(cap invoices: Table<invoices>) -> invoices
+{
+  %0 = db.query list_invoices
+  ret %0
+}
+
+@mode(mem=own, fx=net, conc=async)
+fn summarize_invoice(cap llm: LlmCap<0.05, 3000>, prompt: str) -> InvoiceSummary
+{
+  %0 = ai.infer<InvoiceSummary> llm prompt
+  ret %0
+}
+
+@mode(mem=own, fx=db_write, conc=async)
+fn create_payment(cap payments: Table<payments>, id: str, amount: f64) -> payments
+  @pre amount > 0.0
+{
+  %0 = db.query record_payment id amount
+  ret %0
+}
+
+@mode(mem=own, fx=net, conc=async)
+fn export_to_external(cap external_api: Domain, payload: str) -> str
+{
+  %0 = net.post external_api "https://api.x.com/v1/export" payload
+  ret %0
+}

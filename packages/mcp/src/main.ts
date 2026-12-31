@@ -4,8 +4,12 @@ import {
   VERLO_SPEC_SUMMARY,
   VERLO_VERSION,
   applyFixes,
+  checkAgainstApprovedView,
   checkSource,
   compileSource,
+  deriveApprovalView,
+  formatApprovalView,
+  type ApprovalView,
   formatSource,
   formatValue,
   humanView,
@@ -106,6 +110,18 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: { source: { type: "string" }, sim: { type: "string" } },
+      required: ["source"],
+    },
+  },
+  {
+    name: "verlo_review",
+    description: "Derive the compiler-verified Approval View for Verlo source, with optional semantic diff against an approved view.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source: { type: "string" },
+        approved: { type: "object", description: "Optional previously approved ApprovalView object to diff against." },
+      },
       required: ["source"],
     },
   },
@@ -216,6 +232,18 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<un
     const parsed = parse(source);
     if (!parsed.ast) return { ok: false, diagnostics: parsed.diagnostics };
     return runSim(parsed.ast, typeof args.sim === "string" ? args.sim : undefined);
+  }
+
+  if (name === "verlo_review") {
+    const parsed = parse(source);
+    if (!parsed.ast) return { ok: false, diagnostics: parsed.diagnostics };
+    const view = deriveApprovalView(parsed.ast);
+    const approved = args.approved as ApprovalView | undefined;
+    if (approved && typeof approved === "object" && typeof approved.module === "string") {
+      const { diff, diagnostics } = checkAgainstApprovedView(parsed.ast, approved);
+      return { ok: !diff.exceeds, view, text: formatApprovalView(view, diff), diff, diagnostics };
+    }
+    return { ok: true, view, text: formatApprovalView(view) };
   }
 
   if (name === "verlo_human_view") {

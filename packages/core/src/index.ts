@@ -14,6 +14,7 @@ export * from "./wasm.js";
 export * from "./runtime.js";
 export * from "./sim.js";
 export * from "./human.js";
+export * from "./review.js";
 export * from "./compile.js";
 export * from "./format.js";
 export * from "./fixes.js";

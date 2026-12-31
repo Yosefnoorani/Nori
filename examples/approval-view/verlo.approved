@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "format": "verlo-approval-view",
+  "approvedAt": "2026-12-31T20:06:06.910Z",
+  "modules": {
+    "app.verlo": {
+      "module": "billing_service",
+      "intent": "Multi-tenant invoice reader and AI summarizer",
+      "routes": [
+        {
+          "name": "list_invoices_route",
+          "method": "GET",
+          "path": "/invoices",
+          "handler": "list_invoices_handler",
+          "effects": [
+            "db_read"
+          ],
+          "tables": [
+            "invoices"
+          ],
+          "outboundDomains": [],
+          "maxAiCostUsd": 0,
+          "maxAiTimeoutMs": 0
+        },
+        {
+          "name": "summarize_route",
+          "method": "POST",
+          "path": "/invoices/summary",
+          "handler": "summarize_invoice",
+          "effects": [
+            "net"
+          ],
+          "tables": [],
+          "outboundDomains": [],
+          "maxAiCostUsd": 0.02,
+          "maxAiTimeoutMs": 3000
+        }
+      ],
+      "tables": [
+        {
+          "name": "invoices",
+          "hasTenantColumn": true,
+          "operations": [
+            "read"
+          ],
+          "tenantScoped": true,
+          "accessedBy": [
+            "list_invoices_handler"
+          ]
+        }
+      ],
+      "outboundDomains": [],
+      "aiBudgets": [
+        {
+          "fn": "summarize_invoice",
+          "schema": "InvoiceSummary",
+          "maxCostUsd": 0.02,
+          "timeoutMs": 3000
+        }
+      ],
+      "maxAiCostPerCallUsd": 0.02,
+      "maxAiTimeoutMs": 3000,
+      "effects": [
+        "db_read",
+        "net"
+      ],
+      "capabilities": [
+        {
+          "fn": "list_invoices_handler",
+          "caps": [
+            "invoices: Table<invoices>"
+          ]
+        },
+        {
+          "fn": "summarize_invoice",
+          "caps": [
+            "llm: LlmCap<0.02, 3000>"
+          ]
+        }
+      ],
+      "secrets": [],
+      "logs": [],
+      "functions": [
+        {
+          "name": "list_invoices_handler",
+          "intent": null,
+          "fx": "db_read",
+          "mem": "own",
+          "conc": "async",
+          "durable": false,
+          "caps": [
+            "Table<invoices>"
+          ],
+          "contracts": [],
+          "fallible": false
+        },
+        {
+          "name": "summarize_invoice",
+          "intent": null,
+          "fx": "net",
+          "mem": "own",
+          "conc": "async",
+          "durable": false,
+          "caps": [
+            "LlmCap<0.02, 3000>"
+          ],
+          "contracts": [],
+          "fallible": false
+        }
+      ]
+    }
+  }
+}

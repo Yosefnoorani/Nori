@@ -31,11 +31,11 @@ Ops: math, `phi`, `call`, `try`, `log`, `net.post`, `db.query`, `db.query_batch`
 ## Diagnostics
 `{status, severity, fn, instr, code, message, fix_hint, line, col, span?, fix?}`
 
-`E100_PARSE` syntax. `E200_UNKNOWN_NAME` name. `E200_TYPE` type. `E200_UNKNOWN_CALL` callee. `E200_ARITY` arity. `E200_UNKNOWN_LABEL` label. `E210_SSA_REASSIGN` reassign. `E211_USE_BEFORE_DEF` dom/use. `E212_DUPLICATE_LABEL` dup label. `E213_PHI_PREDS` phi preds. `E213_DUPLICATE_DECL` dup decl. `E214_MISSING_RET` no ret. `E230_CONTRACT_INVALID` contract. `E230_CONTRACT_UNSAT` unsat. `E231_CONTRACT_PRE_VIOLATED` pre. `E232_CONTRACT_POST_VIOLATED` post. `E233_DIV_BY_ZERO` div0. `E300_EFFECT` fx. `E410_CAPABILITY_DENIED` cap. `E420_SECRET_LEAK` secret. `E430_TENANT_ISOLATION` tenant. `E501_UNKNOWN_COLUMN` col. `E502_SQL_INJECTION` SQL. `E510_DB_N_PLUS_ONE` N+1. `E610_BREAKING_SCHEMA` compat. `E710_AI_BUDGET_REQUIRED` LlmCap.
+`E100_PARSE` syntax. `E200_UNKNOWN_NAME` name. `E200_TYPE` type. `E200_UNKNOWN_CALL` callee. `E200_ARITY` arity. `E200_UNKNOWN_LABEL` label. `E210_SSA_REASSIGN` reassign. `E211_USE_BEFORE_DEF` dom/use. `E212_DUPLICATE_LABEL` dup label. `E213_PHI_PREDS` phi preds. `E213_DUPLICATE_DECL` dup decl. `E214_MISSING_RET` no ret. `E230_CONTRACT_INVALID` contract. `E230_CONTRACT_UNSAT` unsat. `E231_CONTRACT_PRE_VIOLATED` pre. `E232_CONTRACT_POST_VIOLATED` post. `E233_DIV_BY_ZERO` div0. `E300_EFFECT` fx. `E410_CAPABILITY_DENIED` cap. `E420_SECRET_LEAK` secret. `E430_TENANT_ISOLATION` tenant. `E501_UNKNOWN_COLUMN` col. `E502_SQL_INJECTION` SQL. `E510_DB_N_PLUS_ONE` N+1. `E610_BREAKING_SCHEMA` compat. `E710_AI_BUDGET_REQUIRED` LlmCap. `E900_EXCEEDS_APPROVED_VIEW` approval.
 
 ## Tooling
 Loop: `verlo_check` -> `verlo_fix` -> `verlo_fmt` -> `verlo_sim|verlo_run`.
-CLI: `check|fix|fmt|explain|lsp|build|run|serve|journal|sim|view|bench|compat|decode|hex`.
+CLI: `check|review|fix|fmt|explain|lsp|build|run|serve|journal|sim|view|bench|compat|decode|hex`.
 MCP: `verlo_check|fix|fmt|inspect|compile|run|sim`.
 Serve: `POST /fn/<name>` calls a function; each declared `route` is served at its method+path (segments `:id`/`{id}` bind path params by name). Tenant: `x-verlo-tenant` header.
 Runtime: SQLite WAL + per-tenant idempotency + redaction. Rosetta: `examples/rosetta/`.

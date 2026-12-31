@@ -412,6 +412,22 @@ const CATALOG: readonly DiagnosticExplanation[] = [
       "broken": "fn ask(prompt: str) -> str { %0 = ai.infer prompt\n  ret %0 }",
       "fixed": "fn ask(cap llm: LlmCap<max_cost=0.05>, prompt: str) -> str { %0 = ai.infer llm prompt\n  ret %0 }"
     }
+  },
+  {
+    "code": "E900_EXCEEDS_APPROVED_VIEW",
+    "title": "Module exceeds approved behavioral view",
+    "category": "security",
+    "severity": "error",
+    "summary": "The module's derived Approval View expands capabilities, data access, outbound hosts, AI budgets, secrets, logs, or routes beyond what is recorded in verlo.approved.",
+    "causes": [
+      "Added a new table read/write, dropped tenant scoping, or added a new outbound connector/host.",
+      "Raised an LlmCap cost/timeout budget, added a new route, effect, log, or secret handler without human re-approval."
+    ],
+    "fix": "Revert the unapproved expansion, or inspect the semantic diff and run `verlo review --approve <file|dir>` after human sign-off.",
+    "example": {
+      "broken": "fn summarize(cap llm: LlmCap<0.05, 3000>, p: str) -> Summary { ... }",
+      "fixed": "fn summarize(cap llm: LlmCap<0.02, 3000>, p: str) -> Summary { ... }"
+    }
   }
 ];
 
