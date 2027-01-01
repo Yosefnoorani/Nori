@@ -1,9 +1,8 @@
 #!/usr/bin/env node
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, relative, resolve } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import {
   applyFixes,
-  checkAgainstApprovedView,
   checkCompatModules,
   checkSource,
   compileSource,
@@ -28,6 +27,18 @@ import {
   type ApprovalView,
   type Diagnostic,
 } from "@verlo/core";
+import {
+  approvalOptions,
+  collectVerloFiles,
+  discoverLockfile,
+  enforceRuntimeApproval,
+  findApprovedEntry,
+  flagValue,
+  inspectApproval,
+  loadLockfile,
+  printApprovalDiagnostic,
+  relPath,
+} from "./approval.js";
 import { SqliteRuntimeHost, startServer } from "./host.js";
 import { startLspServer } from "./lsp.js";
 
@@ -35,12 +46,16 @@ function usage(): never {
   console.error(`verlo <command> [args]
 
 Commands:
-  check <file.verlo...> [--json] [--format sarif] [--approved <file>] [--no-approval]
+  check <file.verlo|dir...> [--json] [--format sarif] [--approved <file>]
+        [--require-approved | --project] [--no-approval]
   review <file|dir> [--json] [--approve] [--lockfile <file>]
       Parse and verify one or more Verlo files.
       Default output is human-readable diagnostics with file:line:col and carets.
       --json emits the structured CheckResult.
       --format sarif emits SARIF 2.1.0 JSON.
+      Without verlo.approved, check warns that the code has not been approved.
+      --require-approved and --project fail unless every file matches an approved view.
+      Use 'verlo check --project <dir>' in CI, or set VERLO_REQUIRE_APPROVED=1.
 
   fix <file.verlo> [--write] [--json]
       Apply safe machine-applicable fixes.
@@ -54,9 +69,9 @@ Commands:
       --check exits non-zero if any file differs from canonical format.
       --write updates files in place.
 
-  build <file.verlo> [-o out.vrb]
-  run <file.verlo> [--fn name] [--db path] [--tenant id] [--idempotency-key key]
-  serve <file.verlo> [--port 3000] [--db ./verlo.db] [--live-http]
+  build <file.verlo> [-o out.vrb] [--approved <file>] [--require-approved]
+  run <file.verlo> [--approved <file>] [--require-approved] [--fn name] [--db path] [--tenant id] [--idempotency-key key]
+  serve <file.verlo> [--approved <file>] [--require-approved] [--port 3000] [--db ./verlo.db] [--live-http]
   journal list --db <path> [--tenant id]
   journal inspect --db <path> --key <key> --tenant <tenant>
   sim <file.verlo>
@@ -80,48 +95,6 @@ function filesFrom(argv: string[], cmd: string): string[] {
 }
 
 
-function collectVerloFiles(target: string): { baseDir: string; isDir: boolean; files: Array<{ abs: string; rel: string }> } {
-  const absTarget = resolve(target);
-  const st = statSync(absTarget);
-  if (!st.isDirectory()) {
-    return {
-      baseDir: dirname(absTarget),
-      isDir: false,
-      files: [{ abs: absTarget, rel: basename(absTarget) }],
-    };
-  }
-  const files: Array<{ abs: string; rel: string }> = [];
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === "node_modules" || entry.name === ".git" || entry.name === "dist") continue;
-      const full = resolve(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.isFile() && entry.name.endsWith(".verlo")) {
-        files.push({ abs: full, rel: relative(absTarget, full).split("\\").join("/") });
-      }
-    }
-  };
-  walk(absTarget);
-  files.sort((a, b) => a.rel.localeCompare(b.rel));
-  return { baseDir: absTarget, isDir: true, files };
-}
-
-function loadLockfile(path: string): ApprovalLockfile | null {
-  if (!existsSync(path)) return null;
-  const raw = JSON.parse(readFileSync(path, "utf8")) as ApprovalLockfile;
-  if (!raw || raw.format !== "verlo-approval-view" || !raw.modules) return null;
-  return raw;
-}
-
-function findApprovedView(lock: ApprovalLockfile, fileAbs: string, modName: string): ApprovalView | null {
-  const base = basename(fileAbs);
-  if (lock.modules[base]) return lock.modules[base]!;
-  for (const [key, view] of Object.entries(lock.modules)) {
-    if (key.endsWith("/" + base) || view.module === modName) return view;
-  }
-  return null;
-}
-
 function errorCount(diagnostics: Diagnostic[]): number {
   return diagnostics.filter((d) => d.status === "error").length;
 }
@@ -132,52 +105,57 @@ async function main(argv: string[]): Promise<void> {
 
   if (cmd === "check") {
     const json = argv.includes("--json");
-    const noApproval = argv.includes("--no-approval");
     const formatFlag = argv.indexOf("--format");
     const format = formatFlag >= 0 ? argv[formatFlag + 1] : undefined;
-    const approvedFlag = argv.indexOf("--approved");
-    const explicitApproved = approvedFlag >= 0 ? argv[approvedFlag + 1] : undefined;
-    if (explicitApproved && !existsSync(resolve(explicitApproved))) {
-      console.error(`Approval lockfile not found: ${explicitApproved}`);
-      process.exit(1);
+    const options = approvalOptions(argv);
+    const approvedIndex = argv.indexOf("--approved");
+    const targets = argv.filter((a, i) =>
+      i > 0 &&
+      !a.startsWith("-") &&
+      !(formatFlag >= 0 && i === formatFlag + 1) &&
+      !(approvedIndex >= 0 && i === approvedIndex + 1),
+    );
+    if (!targets.length) usage();
+    const files: string[] = [];
+    for (const target of targets) {
+      const collected = collectVerloFiles(target);
+      if (!collected.isDir) {
+        files.push(target);
+      } else {
+        if (!collected.files.length) throw new Error("No .verlo files found in " + target);
+        for (const entry of collected.files) files.push(target.replace(/[/\\]+$/, "") + "/" + entry.rel);
+      }
     }
-    const skipVals = new Set([format, explicitApproved].filter(Boolean));
-    const files = filesFrom(argv, "check").filter((f) => !skipVals.has(f));
-    if (!files.length) usage();
     const reports = files.map((file) => {
       const source = read(file);
       const result = checkSource(source);
-      if (!noApproval) {
-        const absFile = resolve(file);
-        const lockPath = explicitApproved ? resolve(explicitApproved) : resolve(dirname(absFile), "verlo.approved");
-        const lock = loadLockfile(lockPath);
-        if (lock) {
-          const parsed = parse(source);
-          if (parsed.ast) {
-            const approvedView = findApprovedView(lock, absFile, parsed.ast.name);
-            if (approvedView) {
-              const { diagnostics } = checkAgainstApprovedView(parsed.ast, approvedView);
-              if (diagnostics.length > 0) {
-                const kept = result.diagnostics.filter((d) => d.status !== "ok");
-                result.diagnostics = [...kept, ...diagnostics];
-                result.status = "error";
-              }
-            }
-          }
-        }
+      const approval = inspectApproval(file, source, options);
+      // Invalid programs are already rejected; report their verification errors first.
+      const errors = result.status === "ok" ? approval.diagnostics.filter((d) => d.status === "error") : [];
+      const warnings = approval.diagnostics.filter((d) => d.status === "warning");
+      if (errors.length > 0) {
+        const kept = result.diagnostics.filter((d) => d.status !== "ok");
+        result.diagnostics = [...kept, ...errors];
+        result.status = "error";
       }
-      return { file, source, result };
+      return { file, source, result, warnings };
     });
     const failed = reports.some((r) => r.result.status !== "ok");
     if (format === "sarif") {
-      process.stdout.write(toSarif(reports.map((r) => ({ file: r.file, diagnostics: r.result.diagnostics }))) + "\n");
+      process.stdout.write(toSarif(reports.map((r) => ({ file: r.file, diagnostics: [...r.result.diagnostics, ...r.warnings] }))) + "\n");
     } else if (json) {
-      const payload = reports.length === 1 ? reports[0]!.result : reports.map((r) => ({ file: r.file, ...r.result }));
+      const withWarnings = (r: typeof reports[number]) =>
+        r.warnings.length ? { ...r.result, diagnostics: [...r.result.diagnostics, ...r.warnings] } : r.result;
+      const payload = reports.length === 1 ? withWarnings(reports[0]!) : reports.map((r) => ({ file: r.file, ...withWarnings(r) }));
       process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
-    } else {
+    }
+    for (const r of reports) {
+      for (const w of r.warnings) printApprovalDiagnostic(r.source, w, r.file);
+    }
+    if (format !== "sarif" && !json) {
       for (const r of reports) {
         if (r.result.status === "ok") {
-          console.log(`ok  ${r.file}`);
+          console.log("ok  " + r.file);
           continue;
         }
         for (const d of r.result.diagnostics) {
@@ -242,7 +220,9 @@ async function main(argv: string[]): Promise<void> {
     const outFlag = argv.indexOf("-o");
     const out = outFlag >= 0 ? argv[outFlag + 1] : file.replace(/\.verlo$/, ".vrb");
     if (!out) usage();
-    const compiled = compileSource(read(file));
+    const buildSource = read(file);
+    enforceRuntimeApproval(file, buildSource, argv);
+    const compiled = compileSource(buildSource);
     if (!compiled.vrb) {
       console.error(JSON.stringify(compiled.check, null, 2));
       process.exit(1);
@@ -273,6 +253,7 @@ async function main(argv: string[]): Promise<void> {
     const idempotencyKey = idemFlag >= 0 ? argv[idemFlag + 1] : undefined;
     const source = read(file);
     const checked = checkSource(source);
+    if (checked.status === "ok") enforceRuntimeApproval(file, source, argv);
     if (checked.status !== "ok") {
       console.error(JSON.stringify(checked, null, 2));
       process.exit(1);
@@ -317,7 +298,7 @@ async function main(argv: string[]): Promise<void> {
     const dbPath = dbFlag >= 0 ? argv[dbFlag + 1] : "./verlo.db";
     if (!dbPath) usage();
     const liveHttp = argv.includes("--live-http");
-    const handle = await startServer({ file, port, dbPath, liveHttp });
+    const handle = await startServer({ file, port, dbPath, liveHttp, approval: approvalOptions(argv) });
     console.log(`serving ${file} on http://${handle.host}:${handle.port} db=${handle.dbPath}`);
     let shuttingDown = false;
     const shutdown = async (signal: string) => {
@@ -389,8 +370,8 @@ async function main(argv: string[]): Promise<void> {
     const json = argv.includes("--json");
     const approve = argv.includes("--approve");
     const lockFlag = argv.indexOf("--lockfile");
-    const explicitLock = lockFlag >= 0 ? argv[lockFlag + 1] : undefined;
-    const target = argv.find((a, i) => i > 0 && !a.startsWith("-") && a !== explicitLock);
+    const explicitLock = flagValue(argv, "--lockfile");
+    const target = argv.find((a, i) => i > 0 && !a.startsWith("-") && !(lockFlag >= 0 && i === lockFlag + 1));
     if (!target) usage();
 
     const collected = collectVerloFiles(target);
@@ -399,8 +380,12 @@ async function main(argv: string[]): Promise<void> {
       process.exit(1);
     }
 
-    const lockPath = explicitLock ? resolve(explicitLock) : resolve(collected.baseDir, "verlo.approved");
+    const lockPath = explicitLock
+      ? resolve(explicitLock)
+      : discoverLockfile(collected.baseDir) ?? resolve(collected.baseDir, "verlo.approved");
     const existingLock = loadLockfile(lockPath);
+    const lockDir = dirname(lockPath);
+    const reviewExplicit = Boolean(explicitLock) && !collected.isDir;
 
     const entries: Array<{
       file: string;
@@ -415,17 +400,43 @@ async function main(argv: string[]): Promise<void> {
         console.error(JSON.stringify(parsed.diagnostics, null, 2));
         process.exit(1);
       }
+      const checked = checkSource(src);
+      if (checked.status !== "ok") {
+        for (const d of checked.diagnostics) {
+          if (d.status === "ok") continue;
+          console.error(formatDiagnosticPretty(src, d, f.rel));
+        }
+        if (approve) {
+          console.error("Cannot approve " + f.rel + ": fix verification errors first. No approval was written.");
+          process.exit(1);
+        }
+        console.error("warning: " + f.rel + " fails verification; this view cannot be approved.");
+      }
       const view = deriveApprovalView(parsed.ast);
-      const prev = existingLock ? findApprovedView(existingLock, f.abs, parsed.ast.name) : null;
+      const prev = existingLock
+        ? findApprovedEntry(existingLock, lockPath, f.abs, parsed.ast.name, reviewExplicit)?.view ?? null
+        : null;
       const diff = prev ? diffApprovalViews(prev, view) : null;
       entries.push({ file: f.rel, view, diff });
     }
 
     if (approve) {
-      const mergedModules: Record<string, ApprovalView> =
-        !collected.isDir && existingLock ? { ...existingLock.modules } : {};
-      for (const e of entries) {
-        mergedModules[e.file] = e.view;
+      const mergedModules: Record<string, ApprovalView> = existingLock ? { ...existingLock.modules } : {};
+      if (collected.isDir) {
+        const prefix = relPath(lockDir, collected.baseDir);
+        for (const key of Object.keys(mergedModules)) {
+          if (!prefix || prefix === "." || key.startsWith(prefix + "/")) delete mergedModules[key];
+        }
+      } else if (reviewExplicit) {
+        const entry = collected.files[0]!;
+        const parsed = parse(readFileSync(entry.abs, "utf8"));
+        const previous = existingLock && parsed.ast
+          ? findApprovedEntry(existingLock, lockPath, entry.abs, parsed.ast.name, true)
+          : null;
+        if (previous && previous.key !== relPath(lockDir, entry.abs)) delete mergedModules[previous.key];
+      }
+      for (let i = 0; i < entries.length; i++) {
+        mergedModules[relPath(lockDir, collected.files[i]!.abs)] = entries[i]!.view;
       }
       const lockfile: ApprovalLockfile = {
         version: 1,
@@ -457,6 +468,7 @@ async function main(argv: string[]): Promise<void> {
         const e = entries[i]!;
         if (i > 0) console.log("");
         console.log(formatApprovalView(e.view, e.diff));
+        if (!e.diff) console.error("warning[W901_NO_APPROVAL]: " + e.file + " (module " + e.view.module + ") has not been approved");
       }
     }
     return;

@@ -1,0 +1,7 @@
+# Copy to .github/CODEOWNERS and replace @your-org/security-reviewers
+# with human reviewers who must approve changes to what the program can do.
+verlo.approved @your-org/security-reviewers
+
+# Protect the review configuration itself from unreviewed changes.
+/.github/CODEOWNERS @your-org/security-reviewers
+/.github/workflows/ @your-org/security-reviewers

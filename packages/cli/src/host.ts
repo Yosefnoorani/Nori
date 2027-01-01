@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { approvalOptions, inspectApproval, printApprovalDiagnostic, type ApprovalOptions } from "./approval.js";
 import { DatabaseSync } from "node:sqlite";
 import {
   CircuitBreakerRegistry,
@@ -497,6 +498,7 @@ export interface ServeOptions {
   host?: string;
   dbPath?: string;
   liveHttp?: boolean;
+  approval?: ApprovalOptions;
   httpTransport?: HttpTransport;
   breakerCooldownMs?: number;
   headersTimeoutMs?: number;
@@ -774,6 +776,13 @@ export async function startServer(options: ServeOptions): Promise<ServeHandle> {
     const detail = checked.diagnostics.map((d) => `${d.code} ${d.message}`).join("; ");
     throw new Error(`refusing to serve ${file}: ${detail}`);
   }
+  const approval = inspectApproval(file, source, options.approval ?? approvalOptions([]));
+  const approvalErrors = approval.diagnostics.filter((d) => d.status === "error");
+  if (approvalErrors.length > 0) {
+    const detail = approvalErrors.map((d) => d.code + " " + d.message).join("; ");
+    throw new Error("refusing to serve " + file + ": " + detail);
+  }
+  for (const d of approval.diagnostics) printApprovalDiagnostic(source, d, options.file);
   const parsed = parse(source);
   if (!parsed.ast) throw new Error(`parse failed for ${file}`);
   const ast = parsed.ast;

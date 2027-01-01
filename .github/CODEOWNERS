@@ -1,0 +1,5 @@
+# Human review is required for changes to approved capability views.
+# This only takes effect when branch protection or a ruleset requires code owner review.
+verlo.approved @Yosefnoorani
+/.github/CODEOWNERS @Yosefnoorani
+/.github/workflows/ @Yosefnoorani

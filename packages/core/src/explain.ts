@@ -428,7 +428,23 @@ const CATALOG: readonly DiagnosticExplanation[] = [
       "broken": "fn summarize(cap llm: LlmCap<0.05, 3000>, p: str) -> Summary { ... }",
       "fixed": "fn summarize(cap llm: LlmCap<0.02, 3000>, p: str) -> Summary { ... }"
     }
+  },
+{
+  "code": "E901_APPROVAL_REQUIRED",
+  "title": "Program has no approved view",
+  "category": "security",
+  "severity": "error",
+  "summary": "The program has no matching entry in verlo.approved, and an approval is required.",
+  "causes": [
+    "The approval lockfile is missing or was deleted.",
+    "A new file was added to a project without human approval."
+  ],
+  "fix": "Review the program with verlo review and have a human approve it with verlo review --approve.",
+  "example": {
+    "broken": "mod service",
+    "fixed": "mod service"
   }
+}
 ];
 
 const BY_CODE = new Map<string, DiagnosticExplanation>(CATALOG.map((e) => [e.code, e]));

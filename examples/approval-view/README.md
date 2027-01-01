@@ -25,3 +25,15 @@ This example demonstrates Verlo's compiler-verified Approval View workflow:
    ```bash
    npm run verlo -- check examples/approval-view/app-expanded.verlo --approved examples/approval-view/verlo.approved
    ```
+
+4. **Enforce approval in CI:**
+   ~~~bash
+   npm run verlo -- check examples/approval-view/app.verlo --require-approved
+   ~~~
+   For your own application directory, use `verlo check --project <dir>` by default in CI.
+   This example directory also contains the unapproved expanded variant, so the command above
+   names `app.verlo` directly. Without a lockfile, an ordinary check prints a warning;
+   `--require-approved` and `--project` fail with `E901_APPROVAL_REQUIRED`.
+
+Changing a route's handler, or adding capabilities, effects, tables, or outbound hosts to an
+existing route, also requires approval. See [approval enforcement and CODEOWNERS](../../docs/APPROVALS.md).

@@ -1,3 +1,5 @@
+> Superseded by [Verlo launch copy — 2027](launch-2027.md). This archived file uses Verlo's earlier positioning; use the 2027 copy for new posts.
+
 # Verlo v0.1.0 — Final Launch Posts
 
 All links verified HTTP 200 on 2026-12-26:

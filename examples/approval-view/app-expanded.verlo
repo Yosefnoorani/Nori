@@ -1,4 +1,5 @@
 mod billing_service
+
 @intent "Multi-tenant invoice reader and AI summarizer"
 
 schema InvoiceSummary {

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "format": "verlo-approval-view",
-  "approvedAt": "2026-12-31T20:06:06.910Z",
+  "approvedAt": "2027-01-01T08:47:48.444Z",
   "modules": {
     "app.verlo": {
       "module": "billing_service",
@@ -20,7 +20,15 @@
           ],
           "outboundDomains": [],
           "maxAiCostUsd": 0,
-          "maxAiTimeoutMs": 0
+          "maxAiTimeoutMs": 0,
+          "capabilities": [
+            "Table<invoices>"
+          ],
+          "tableAccess": [
+            "invoices:read"
+          ],
+          "secrets": [],
+          "logs": false
         },
         {
           "name": "summarize_route",
@@ -33,7 +41,13 @@
           "tables": [],
           "outboundDomains": [],
           "maxAiCostUsd": 0.02,
-          "maxAiTimeoutMs": 3000
+          "maxAiTimeoutMs": 3000,
+          "capabilities": [
+            "LlmCap<0.02, 3000>"
+          ],
+          "tableAccess": [],
+          "secrets": [],
+          "logs": false
         }
       ],
       "tables": [

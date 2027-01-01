@@ -1,3 +1,5 @@
+> Superseded by [Verlo launch copy — 2027](launch-2027.md). This archived file uses Verlo's earlier positioning; use the 2027 copy for new posts.
+
 ---
 title: "Why I Built Verlo: Catching Tenant Leaks in AI-Written Backend Code at Compile Time"
 published: false

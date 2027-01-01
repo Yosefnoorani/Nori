@@ -1,0 +1,268 @@
+{
+  "version": 1,
+  "format": "verlo-approval-view",
+  "approvedAt": "2027-01-01T08:47:48.537Z",
+  "modules": {
+    "app.verlo": {
+      "module": "saas_tenant_api",
+      "intent": "Multi-tenant invoicing API: projects and invoices per tenant, plus a budgeted AI summary",
+      "routes": [
+        {
+          "name": "list_projects_route",
+          "method": "GET",
+          "path": "/projects",
+          "handler": "list_projects_handler",
+          "effects": [
+            "db_read"
+          ],
+          "tables": [
+            "projects"
+          ],
+          "outboundDomains": [],
+          "maxAiCostUsd": 0,
+          "maxAiTimeoutMs": 0,
+          "capabilities": [
+            "Table<projects>"
+          ],
+          "tableAccess": [
+            "projects:read"
+          ],
+          "secrets": [],
+          "logs": false
+        },
+        {
+          "name": "create_invoice_route",
+          "method": "POST",
+          "path": "/invoices",
+          "handler": "create_invoice",
+          "effects": [
+            "db_write"
+          ],
+          "tables": [
+            "invoices"
+          ],
+          "outboundDomains": [],
+          "maxAiCostUsd": 0,
+          "maxAiTimeoutMs": 0,
+          "capabilities": [
+            "Table<invoices>"
+          ],
+          "tableAccess": [
+            "invoices:write"
+          ],
+          "secrets": [],
+          "logs": false
+        },
+        {
+          "name": "summarize_invoice_route",
+          "method": "POST",
+          "path": "/invoices/summary",
+          "handler": "summarize_invoice",
+          "effects": [
+            "net"
+          ],
+          "tables": [],
+          "outboundDomains": [],
+          "maxAiCostUsd": 0.02,
+          "maxAiTimeoutMs": 3000,
+          "capabilities": [
+            "LlmCap<0.02, 3000>"
+          ],
+          "tableAccess": [],
+          "secrets": [],
+          "logs": false
+        }
+      ],
+      "tables": [
+        {
+          "name": "invoices",
+          "hasTenantColumn": true,
+          "operations": [
+            "read",
+            "write"
+          ],
+          "tenantScoped": true,
+          "accessedBy": [
+            "create_invoice",
+            "get_invoice_handler",
+            "invoices_by_project",
+            "list_invoices_handler"
+          ]
+        },
+        {
+          "name": "projects",
+          "hasTenantColumn": true,
+          "operations": [
+            "read",
+            "write"
+          ],
+          "tenantScoped": true,
+          "accessedBy": [
+            "create_project",
+            "invoices_by_project",
+            "list_projects_handler"
+          ]
+        }
+      ],
+      "outboundDomains": [],
+      "aiBudgets": [
+        {
+          "fn": "summarize_invoice",
+          "schema": "InvoiceSummary",
+          "maxCostUsd": 0.02,
+          "timeoutMs": 3000
+        }
+      ],
+      "maxAiCostPerCallUsd": 0.02,
+      "maxAiTimeoutMs": 3000,
+      "effects": [
+        "db_read",
+        "db_write",
+        "net"
+      ],
+      "capabilities": [
+        {
+          "fn": "create_invoice",
+          "caps": [
+            "invoices: Table<invoices>"
+          ]
+        },
+        {
+          "fn": "create_project",
+          "caps": [
+            "projects: Table<projects>"
+          ]
+        },
+        {
+          "fn": "get_invoice_handler",
+          "caps": [
+            "invoices: Table<invoices>"
+          ]
+        },
+        {
+          "fn": "invoices_by_project",
+          "caps": [
+            "invoices: Table<invoices>",
+            "projects: Table<projects>"
+          ]
+        },
+        {
+          "fn": "list_invoices_handler",
+          "caps": [
+            "invoices: Table<invoices>"
+          ]
+        },
+        {
+          "fn": "list_projects_handler",
+          "caps": [
+            "projects: Table<projects>"
+          ]
+        },
+        {
+          "fn": "summarize_invoice",
+          "caps": [
+            "llm: LlmCap<0.02, 3000>"
+          ]
+        }
+      ],
+      "secrets": [],
+      "logs": [],
+      "functions": [
+        {
+          "name": "create_invoice",
+          "intent": null,
+          "fx": "db_write",
+          "mem": "own",
+          "conc": "async",
+          "durable": true,
+          "caps": [
+            "Table<invoices>"
+          ],
+          "contracts": [
+            "@pre amount > 0.0"
+          ],
+          "fallible": false
+        },
+        {
+          "name": "create_project",
+          "intent": null,
+          "fx": "db_write",
+          "mem": "own",
+          "conc": "async",
+          "durable": false,
+          "caps": [
+            "Table<projects>"
+          ],
+          "contracts": [],
+          "fallible": false
+        },
+        {
+          "name": "get_invoice_handler",
+          "intent": null,
+          "fx": "db_read",
+          "mem": "own",
+          "conc": "async",
+          "durable": false,
+          "caps": [
+            "Table<invoices>"
+          ],
+          "contracts": [],
+          "fallible": false
+        },
+        {
+          "name": "invoices_by_project",
+          "intent": null,
+          "fx": "db_read",
+          "mem": "own",
+          "conc": "async",
+          "durable": false,
+          "caps": [
+            "Table<invoices>",
+            "Table<projects>"
+          ],
+          "contracts": [],
+          "fallible": false
+        },
+        {
+          "name": "list_invoices_handler",
+          "intent": null,
+          "fx": "db_read",
+          "mem": "own",
+          "conc": "async",
+          "durable": false,
+          "caps": [
+            "Table<invoices>"
+          ],
+          "contracts": [],
+          "fallible": false
+        },
+        {
+          "name": "list_projects_handler",
+          "intent": null,
+          "fx": "db_read",
+          "mem": "own",
+          "conc": "async",
+          "durable": false,
+          "caps": [
+            "Table<projects>"
+          ],
+          "contracts": [],
+          "fallible": false
+        },
+        {
+          "name": "summarize_invoice",
+          "intent": null,
+          "fx": "net",
+          "mem": "own",
+          "conc": "async",
+          "durable": false,
+          "caps": [
+            "LlmCap<0.02, 3000>"
+          ],
+          "contracts": [],
+          "fallible": false
+        }
+      ]
+    }
+  }
+}

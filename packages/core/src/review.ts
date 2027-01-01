@@ -53,6 +53,12 @@ export interface RouteView {
   outboundDomains: string[];
   maxAiCostUsd: number;
   maxAiTimeoutMs: number;
+  /** Transitive capabilities reachable from the handler. Optional for legacy lockfiles. */
+  capabilities?: string[];
+  /** Transitive table operations, for example "invoices:read". */
+  tableAccess?: string[];
+  secrets?: string[];
+  logs?: boolean;
 }
 
 export interface FunctionSummaryView {
@@ -110,6 +116,10 @@ export interface ApprovalDiff {
   widening: ApprovalDiffItem[];
   narrowing: ApprovalDiffItem[];
 }
+
+const HIGHER_ORDER_SLICE = new Set([
+  "slice.map", "slice.filter", "slice.reduce", "slice.flat_map", "slice.group_by", "slice.any", "slice.all",
+]);
 
 function sortedUnique(items: Iterable<string>): string[] {
   return [...new Set(items)].sort();
@@ -170,9 +180,11 @@ export function deriveApprovalView(mod: ModuleAst): ApprovalView {
   for (const fn of fns) {
     const set = new Set<string>();
     for (const op of instrOps(fn.body)) {
-      if (op.op === "call" && op.args[0]?.kind === "name" && fnMap.has(op.args[0].name)) {
-        set.add(op.args[0].name);
-      }
+      let index = -1;
+      if (op.op === "call" || op.op === "async.spawn" || op.op === "async.fanout" || op.op === "policy.retry") index = 0;
+      else if (HIGHER_ORDER_SLICE.has(op.op)) index = 1;
+      const target = index >= 0 ? op.args[index] : undefined;
+      if (target?.kind === "name" && fnMap.has(target.name)) set.add(target.name);
     }
     callees.set(fn.name, set);
   }
@@ -215,7 +227,6 @@ export function deriveApprovalView(mod: ModuleAst): ApprovalView {
   const secrets: SecretHandlingView[] = [];
 
   for (const fn of fns) {
-    const paramMap = new Map(fn.params.map((p) => [p.name, p]));
     const ops = instrOps(fn.body);
 
     // Table capabilities on params also indicate potential table access
@@ -304,20 +315,15 @@ export function deriveApprovalView(mod: ModuleAst): ApprovalView {
         }
       }
       if (op.op === "ai.infer") {
-        const capArg = op.args[0];
+        // Match the runtime, which enforces the function's first positive LlmCap,
+        // including for the shorthand form ai.infer<S> prompt.
         let maxCost = 0;
         let timeoutMs = 0;
-        if (capArg?.kind === "name") {
-          const p = paramMap.get(capArg.name);
-          if (p && p.type.kind === "llmcap") {
+        for (const p of fn.params) {
+          if (p.cap && p.type.kind === "llmcap" && p.type.maxCost > 0 && p.type.timeoutMs > 0) {
             maxCost = p.type.maxCost;
             timeoutMs = p.type.timeoutMs;
-          } else {
-            const top = topCaps.find((c) => c.name === capArg.name);
-            if (top && top.type.kind === "llmcap") {
-              maxCost = top.type.maxCost;
-              timeoutMs = top.type.timeoutMs;
-            }
+            break;
           }
         }
         aiBudgets.push({
@@ -407,6 +413,22 @@ export function deriveApprovalView(mod: ModuleAst): ApprovalView {
         outboundDomains.filter((d) => d.usedBy.some((fn) => reach.has(fn))).map((d) => d.domain),
       );
       const rAi = aiBudgets.filter((b) => reach.has(b.fn));
+      const rCaps = [...reach].flatMap((name) =>
+        (fnMap.get(name)?.params ?? []).filter((p) => p.cap).map((p) => typeToString(p.type)),
+      );
+      const rAccess: string[] = [];
+      for (const name of reach) {
+        const fn = fnMap.get(name);
+        if (!fn) continue;
+        for (const op of instrOps(fn.body)) {
+          if ((op.op === "db.query" || op.op === "db.query_batch") && op.args[0]?.kind === "name") {
+            const q = queryMap.get(op.args[0].name);
+            if (!q) continue;
+            rAccess.push(q.table + ":" + (q.op === "select" ? "read" : "write"));
+            for (const j of q.joins) rAccess.push(j.table + ":read");
+          }
+        }
+      }
       return {
         name: r.name,
         method: r.method.toUpperCase(),
@@ -417,6 +439,10 @@ export function deriveApprovalView(mod: ModuleAst): ApprovalView {
         outboundDomains: rDomains,
         maxAiCostUsd: rAi.reduce((m, b) => Math.max(m, b.maxCostUsd), 0),
         maxAiTimeoutMs: rAi.reduce((m, b) => Math.max(m, b.timeoutMs), 0),
+        capabilities: sortedUnique(rCaps),
+        tableAccess: sortedUnique(rAccess),
+        secrets: sortedUnique(secrets.filter((x) => reach.has(x.fn)).map((x) => x.fn)),
+        logs: [...reach].some((name) => directLogs.has(name)),
       };
     })
     .sort((a, b) => `${a.method} ${a.path}`.localeCompare(`${b.method} ${b.path}`));
@@ -742,18 +768,88 @@ export function diffApprovalViews(approved: ApprovalView, current: ApprovalView)
     }
   }
 
-  // 8. Public routes
+  // 8. Public routes: compare handlers and everything each route can reach.
   const appRoutes = new Map(approved.routes.map((r) => [`${r.method} ${r.path}`, r]));
   const curRoutes = new Map(current.routes.map((r) => [`${r.method} ${r.path}`, r]));
-  for (const [key, cur] of curRoutes) {
-    if (!appRoutes.has(key)) {
+  const seenRoutes = new Set<string>();
+
+  const llmCap = (c: string): { max: number; ms: number } | null => {
+    const m = /^LlmCap<([^,>]+),\s*([^>]+)>$/.exec(c);
+    return m ? { max: Number(m[1]), ms: Number(m[2]) } : null;
+  };
+  const routeCaps = (r: RouteView): string[] => {
+    if (r.capabilities) return r.capabilities;
+    // Legacy lockfiles only recorded capabilities per function.
+    const direct = approved.capabilities?.find((c) => c.fn === r.handler)?.caps ?? [];
+    return sortedUnique(direct.map((c) => c.slice(c.indexOf(":") + 1).trim()));
+  };
+
+  for (const cur of current.routes) {
+    const key = `${cur.method} ${cur.path}`;
+    const add = (message: string): void => {
+      widening.push({ kind: "widening", category: "route", fn: cur.handler, message: `route ${key} ${message}` });
+    };
+    const remove = (message: string): void => {
+      narrowing.push({ kind: "narrowing", category: "route", fn: cur.handler, message: `route ${key} ${message}` });
+    };
+    if (seenRoutes.has(key)) add(`is declared more than once (-> ${cur.handler})`);
+    seenRoutes.add(key);
+
+    const app = appRoutes.get(key);
+    if (!app) {
       widening.push({
         kind: "widening",
         category: "route",
         fn: cur.handler,
         message: `new public route: ${key} -> ${cur.handler}`,
       });
+      continue;
     }
+    if (app.handler !== cur.handler) {
+      add(`handler changed from '${app.handler}' to '${cur.handler}'`);
+    }
+    const compare = (label: string, before: string[], after: string[]): void => {
+      for (const x of after) if (!before.includes(x)) add(`gained ${label} '${x}'`);
+      for (const x of before) if (!after.includes(x)) remove(`dropped ${label} '${x}'`);
+    };
+
+    compare("effect", app.effects ?? [], cur.effects ?? []);
+    compare("table", app.tables ?? [], cur.tables ?? []);
+    if (app.tableAccess && cur.tableAccess) {
+      // Report added access operations; also compare reads and writes so a read-only
+      // route cannot start writing to a table it already reads.
+      compare("table access", app.tableAccess, cur.tableAccess);
+    }
+    compare("outbound host", app.outboundDomains ?? [], cur.outboundDomains ?? []);
+
+    const beforeCaps = routeCaps(app);
+    const afterCaps = routeCaps(cur);
+    const llmList = (caps: string[]) => caps.map(llmCap).filter((x): x is { max: number; ms: number } => x !== null);
+    const beforeLlm = llmList(beforeCaps);
+    const afterLlm = llmList(afterCaps);
+    compare("capability", beforeCaps.filter((c) => !llmCap(c)), afterCaps.filter((c) => !llmCap(c)));
+    for (const cap of afterCaps) {
+      const llm = llmCap(cap);
+      if (llm && !beforeLlm.some((b) => b.max >= llm.max && b.ms >= llm.ms)) add(`gained capability '${cap}'`);
+    }
+    for (const cap of beforeCaps) {
+      const llm = llmCap(cap);
+      if (llm && !afterLlm.some((a) => a.max >= llm.max && a.ms >= llm.ms)) remove(`dropped capability '${cap}'`);
+    }
+
+    if ((cur.maxAiCostUsd ?? 0) > (app.maxAiCostUsd ?? 0)) {
+      add(`max AI cost rose from $${app.maxAiCostUsd ?? 0} to $${cur.maxAiCostUsd}`);
+    } else if ((cur.maxAiCostUsd ?? 0) < (app.maxAiCostUsd ?? 0)) {
+      remove(`max AI cost lowered from $${app.maxAiCostUsd} to $${cur.maxAiCostUsd}`);
+    }
+    if ((cur.maxAiTimeoutMs ?? 0) > (app.maxAiTimeoutMs ?? 0)) {
+      add(`max AI timeout rose from ${app.maxAiTimeoutMs ?? 0}ms to ${cur.maxAiTimeoutMs}ms`);
+    } else if ((cur.maxAiTimeoutMs ?? 0) < (app.maxAiTimeoutMs ?? 0)) {
+      remove(`max AI timeout lowered from ${app.maxAiTimeoutMs}ms to ${cur.maxAiTimeoutMs}ms`);
+    }
+    if (app.secrets && cur.secrets) compare("secret handler", app.secrets, cur.secrets);
+    if (app.logs === false && cur.logs === true) add("now writes logs");
+    if (app.logs === true && cur.logs === false) remove("no longer writes logs");
   }
   for (const [key] of appRoutes) {
     if (!curRoutes.has(key)) {

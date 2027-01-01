@@ -32,6 +32,109 @@ specific diagnostic, before anything runs.
   `POST /invoices/summary` to their handlers. `verlo serve` serves them alongside
   `POST /fn/<name>`.
 
+## Approve what the API can do
+
+The committed [`verlo.approved`](verlo.approved) records the capabilities a human approved for
+[`app.verlo`](app.verlo). The broken variants and [`app-expanded.verlo`](app-expanded.verlo) are
+separate demonstration files and are not part of that approval.
+
+~~~bash
+node packages/cli/dist/main.js review examples/saas-tenant-api/app.verlo
+node packages/cli/dist/main.js check examples/saas-tenant-api/app.verlo --require-approved
+~~~
+
+Actual output of `verlo review`:
+
+~~~text
+VERLO APPROVAL VIEW — module saas_tenant_api
+Intent: Multi-tenant invoicing API: projects and invoices per tenant, plus a budgeted AI summary
+============================================================
+
+Public Routes:
+  GET    /projects  -> list_projects_handler  [fx=db_read | tables=projects]
+  POST   /invoices  -> create_invoice  [fx=db_write | tables=invoices]
+  POST   /invoices/summary  -> summarize_invoice  [fx=net | ai<=$0.02/3000ms]
+
+Data Access (Tables & Ownership):
+  - invoices: read, write | tenant-scoped (ctx.tenant) | by: create_invoice, get_invoice_handler, invoices_by_project, list_invoices_handler
+  - projects: read, write | tenant-scoped (ctx.tenant) | by: create_project, invoices_by_project, list_projects_handler
+
+Outbound Network:
+  (none)
+
+AI / LLM Budgets:
+  Max per call: $0.02 USD, 3000ms timeout
+  - summarize_invoice: ai.infer<InvoiceSummary> <= $0.02 USD, 3000ms
+
+Effects: db_read, db_write, net
+Capabilities:
+  - create_invoice: invoices: Table<invoices>
+  - create_project: projects: Table<projects>
+  - get_invoice_handler: invoices: Table<invoices>
+  - invoices_by_project: invoices: Table<invoices>, projects: Table<projects>
+  - list_invoices_handler: invoices: Table<invoices>
+  - list_projects_handler: projects: Table<projects>
+  - summarize_invoice: llm: LlmCap<0.02, 3000>
+
+Secrets & Logging:
+  Secrets: (none)
+  Logs: (none)
+
+Guarantees & Failure Modes:
+  - create_invoice: @durable | @pre amount > 0.0
+
+Diff vs. verlo.approved:
+  (no behavioral changes — matches approved view)
+~~~
+
+As elsewhere in this view, `verlo serve` also exposes every function under `POST /fn/<name>`;
+the route list above shows declared routes only.
+
+[`app-expanded.verlo`](app-expanded.verlo) simulates an agent change: it points `GET /projects`
+at the AI summary handler and raises the model budget from $0.02 / 3000ms to $0.10 / 5000ms.
+It passes the static safety checks, but it exceeds the approved view:
+
+~~~bash
+node packages/cli/dist/main.js check examples/saas-tenant-api/app-expanded.verlo --approved examples/saas-tenant-api/verlo.approved
+~~~
+
+Exit code 1:
+
+~~~text
+examples/saas-tenant-api/app-expanded.verlo:110:1: error[E900_EXCEEDS_APPROVED_VIEW]: Module 'saas_tenant_api' exceeds its approved behavioral view (10 unapproved expansions):
+  + [ai_budget] max AI cost in 'summarize_invoice' rose from $0.02 to $0.1
+  + [ai_budget] max AI timeout in 'summarize_invoice' rose from 3000ms to 5000ms
+  + [route] route GET /projects handler changed from 'list_projects_handler' to 'summarize_invoice'
+  + [route] route GET /projects gained effect 'net'
+  + [route] route GET /projects gained capability 'LlmCap<0.1, 5000>'
+  + [route] route GET /projects max AI cost rose from $0 to $0.1
+  + [route] route GET /projects max AI timeout rose from 0ms to 5000ms
+  + [route] route POST /invoices/summary gained capability 'LlmCap<0.1, 5000>'
+  + [route] route POST /invoices/summary max AI cost rose from $0.02 to $0.1
+  + [route] route POST /invoices/summary max AI timeout rose from 3000ms to 5000ms
+    |
+110 | fn summarize_invoice(cap llm: LlmCap<0.10, 5000>, prompt: str) -> InvoiceSummary
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = hint: Revert the unapproved capability/effect expansion, or inspect and approve it with 'verlo review --approve <file|dir>'.
+~~~
+
+To try approving a change without modifying the committed example:
+
+~~~bash
+mkdir -p /tmp/verlo-saas
+cp examples/saas-tenant-api/app.verlo /tmp/verlo-saas/app.verlo
+node packages/cli/dist/main.js review /tmp/verlo-saas/app.verlo --approve
+cp examples/saas-tenant-api/app-expanded.verlo /tmp/verlo-saas/app.verlo
+node packages/cli/dist/main.js review /tmp/verlo-saas/app.verlo
+node packages/cli/dist/main.js check /tmp/verlo-saas/app.verlo --require-approved   # exits 1
+node packages/cli/dist/main.js review /tmp/verlo-saas/app.verlo --approve             # after a human reviews the diff
+node packages/cli/dist/main.js check /tmp/verlo-saas/app.verlo --require-approved   # passes
+rm -rf /tmp/verlo-saas
+~~~
+
+In CI, use `verlo check --project <dir>` so that missing approvals fail.
+See [approval enforcement and CODEOWNERS](../../docs/APPROVALS.md).
+
 ## Run it from a fresh clone
 
 ```bash
@@ -247,6 +350,25 @@ An `LlmCap` with a zero budget (`LlmCap<0, 0>`), or an `LlmCap` parameter that i
 marked `cap`, is rejected too. A misspelled schema such as `ai.infer<InvoiceSumary>` is
 rejected with `E200_TYPE`.
 
+## Fix the broken variants
+
+`verlo fix` prints the repaired source; with `--write` it changes the file. Try it on copies:
+
+~~~bash
+mkdir -p /tmp/verlo-saas-fix
+cp examples/saas-tenant-api/broken/* /tmp/verlo-saas-fix/
+node packages/cli/dist/main.js fix /tmp/verlo-saas-fix/01-cross-tenant-leak.verlo --write
+node packages/cli/dist/main.js fix /tmp/verlo-saas-fix/02-dropped-capability.verlo --write
+node packages/cli/dist/main.js fix /tmp/verlo-saas-fix/04-ai-without-budget.verlo --write
+node packages/cli/dist/main.js check /tmp/verlo-saas-fix/01-cross-tenant-leak.verlo /tmp/verlo-saas-fix/02-dropped-capability.verlo /tmp/verlo-saas-fix/04-ai-without-budget.verlo
+node packages/cli/dist/main.js fix /tmp/verlo-saas-fix/03-ai-budget-exceeded.verlo --write   # exits 1, no automatic fix
+rm -rf /tmp/verlo-saas-fix
+~~~
+
+The copies are outside the approved project, so `verlo check` prints a warning that they have
+no approval. Variants 1, 2, and 4 are restored exactly to `app.verlo`. Variant 3 is left
+unchanged because choosing a budget is a product decision.
+
 ## TypeScript + Zod + ESLint vs Verlo
 
 This compares what each toolchain reports **by default, at compile/lint time**, for the
@@ -283,6 +405,9 @@ about defaults and typical setups, not about what is theoretically impossible.
   automatically. For variant 3 (a budget that is too small) it offers no fix and leaves
   the file unchanged, because the right budget is a product decision; apply the hint by
   hand.
+- **The approval view lists declared routes.** `verlo serve` also exposes every function as
+  `POST /fn/<name>`. Those functions' capabilities are listed in the view, but they are not
+  shown as declared routes.
 - **Verlo is a separate language.** Using these checks means writing the backend (or the
   sensitive parts of it) in Verlo, not adding a plugin to an existing TypeScript codebase.
 

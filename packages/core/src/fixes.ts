@@ -1,4 +1,5 @@
 import { checkSource } from "./verifier.js";
+import { parse } from "./parser.js";
 import { attachFixes, synthesizeFix } from "./fixmeta.js";
 import type { Diagnostic, FixPatch } from "./diagnostics.js";
 
@@ -42,6 +43,33 @@ export function applyFixes(
     patches.sort((a, b) => b.fix.startLine - a.fix.startLine || b.fix.endLine - a.fix.endLine);
     let next = source;
     for (const p of patches) next = applyPatch(next, p.fix);
+    // Connect shorthand ai.infer calls in functions whose missing budget was just repaired.
+    const repaired = new Set(
+      patches.filter((p) => p.diag.code === "E710_AI_BUDGET_REQUIRED" && p.diag.fn).map((p) => p.diag.fn!),
+    );
+    if (repaired.size > 0) {
+      const parsed = parse(next);
+      const lines = next.replace(String.fromCharCode(13), "").split(String.fromCharCode(10));
+      let changed = false;
+      for (const d of parsed.ast?.decls ?? []) {
+        if (d.kind !== "fn" || !repaired.has(d.name)) continue;
+        if (!d.params.some((p) => p.cap && p.name === "llm" && p.type.kind === "llmcap")) continue;
+        for (const ins of d.body) {
+          if ((ins.kind === "assign" || ins.kind === "side") && ins.op === "ai.infer" && ins.args.length === 1) {
+            const i = ins.line - 1;
+            const line = lines[i];
+            if (line === undefined) continue;
+            const updated = line.replace(/(ai\.infer(?:<[^>]+>)?)(\s+)/, "$1 llm$2");
+            if (updated !== line) {
+              lines[i] = updated;
+              changed = true;
+            }
+          }
+        }
+      }
+      if (changed) next = lines.join("\n");
+    }
+
     let rechecked = checkSource(next);
     // Never hand back source that no longer parses: if a patch broke the syntax,
     // drop the fixes and return the original source unchanged.

@@ -33,4 +33,15 @@ jobs:
             echo "expected examples/06-break-tenant.verlo to fail check"
             exit 1
           fi
+      - name: Require approved capability views
+        run: |
+          set -euo pipefail
+          cli="node packages/cli/dist/main.js"
+          $cli check --require-approved examples/approval-view/app.verlo examples/saas-tenant-api/app.verlo
+          for name in approval-view saas-tenant-api; do
+            if $cli check --require-approved "examples/$name/app-expanded.verlo" --approved "examples/$name/verlo.approved"; then
+              echo "expected examples/$name/app-expanded.verlo to fail approval check"
+              exit 1
+            fi
+          done
       - run: npm run bench
